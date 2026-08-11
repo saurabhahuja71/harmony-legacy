@@ -3,7 +3,7 @@
 # Prereq: sglang-up  OR  sglang-tunnel (if server already running)
 
 [agent]
-model = "qwen2.5-coder-32b-q4_k_m.gguf"
+model = "Darwin-9B-Opus"
 temperature = 0.2
 max_tokens = 4096
 max_turns = 50
