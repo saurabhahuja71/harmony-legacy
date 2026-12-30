@@ -28,6 +28,16 @@ fn token_from_bashrc(names: &[String]) -> Option<String> {
     }
     None
 }
+fn pipeline_id_from_url(url: &str) -> Option<i64> {
+    let path = reqwest::Url::parse(url)
+        .ok()?
+        .path()
+        .trim_matches('/')
+        .to_string();
+    let (_, pipeline) = path.split_once("/-/pipelines/")?;
+    pipeline.split('/').next()?.parse().ok()
+}
+
 fn project_from_url(url: &str) -> Result<(String, String), ToolError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| ToolError::InvalidArgs(format!("invalid GitLab URL: {e}")))?;
@@ -117,7 +127,11 @@ impl Tool for GitlabInvestigateTool {
             .build()
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         let encoded = urlencoding::encode(&project);
-        let endpoint=format!("https://{host}/api/v4/projects/{encoded}/pipelines?source=schedule&status=failed&per_page=5");
+        let requested_pipeline = pipeline_id_from_url(url);
+        let endpoint = match requested_pipeline {
+            Some(id) => format!("https://{host}/api/v4/projects/{encoded}/pipelines/{id}"),
+            None => format!("https://{host}/api/v4/projects/{encoded}/pipelines?source=schedule&status=failed&per_page=5"),
+        };
         let response = client
             .get(endpoint)
             .header("PRIVATE-TOKEN", token.clone())
@@ -130,14 +144,29 @@ impl Tool for GitlabInvestigateTool {
                 is_error: true,
             });
         }
-        let pipelines: Vec<Value> = response
+        let payload: Value = response
             .json()
             .await
             .map_err(|e| ToolError::Execution(format!("invalid GitLab response: {e}")))?;
-        let mut lines = vec![
-            format!("project: {project}"),
-            format!("failed_scheduled_pipelines: {}", pipelines.len()),
-        ];
+        let pipelines: Vec<Value> = if requested_pipeline.is_some() {
+            vec![payload]
+        } else {
+            serde_json::from_value(payload)
+                .map_err(|e| ToolError::Execution(format!("invalid GitLab pipeline list: {e}")))?
+        };
+        let mut lines = vec![format!("project: {project}")];
+        if let Some(id) = requested_pipeline {
+            let status = pipelines
+                .first()
+                .and_then(|pipeline| pipeline["status"].as_str())
+                .unwrap_or("unknown");
+            lines.push(format!("requested_pipeline: {id} status: {status}"));
+            if status != "failed" {
+                lines.push("result: requested pipeline is not failed".into());
+            }
+        } else {
+            lines.push(format!("failed_scheduled_pipelines: {}", pipelines.len()));
+        }
         for pipeline in pipelines.into_iter().take(5) {
             let id = pipeline["id"].as_i64().unwrap_or_default();
             let web = pipeline["web_url"].as_str().unwrap_or("");

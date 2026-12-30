@@ -338,9 +338,14 @@ impl Agent {
                 Ok(value) => (value.output, value.is_error),
                 Err(error) => (error.to_string(), true),
             };
+            let tool_summary = if is_error {
+                "GitLab investigation blocked; see the final report.".to_string()
+            } else {
+                "GitLab investigation completed; evidence is in the final report.".to_string()
+            };
             emit(AgentEvent::ToolCallEnd {
                 name: "gitlab_investigate_failed_jobs".into(),
-                output: output.clone(),
+                output: tool_summary,
                 is_error,
             });
             if let Some(task) = session.task.as_mut() {
