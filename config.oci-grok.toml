@@ -1,3 +1,5 @@
+# Harmony through OCI Generative AI (Grok + GPT-5.x on the same endpoint).
+# `oh` uses this config. `/model` opens a picker across these models.
 [agent]
 model = "xai.grok-4.7"
 temperature = 0.2
@@ -6,14 +8,20 @@ max_turns = 50
 full_auto = false
 permission_mode = "ask"
 instructions_file = "${HOME}/.codex/AGENTS.md"
-system_prompt = "You are Harmony, a precise coding agent. Use tools for evidence, make only requested changes, and report verification results honestly."
+system_prompt = "You are Harmony, a precise coding agent. Prefer tools over narration. Do not explain your plan before acting. Do not restate tool output. Keep assistant replies short; lead with the answer or the change made, then only essential evidence."
 
 [[providers]]
-name = "oci-grok"
+name = "oci-genai"
 kind = "openai_compatible"
 base_url = "https://inference.generativeai.us-ashburn-1.oci.oraclecloud.com/openai/v1"
 api_key_env = "OCI_GENAI_API_KEY"
-models = ["xai.grok-4.7"]
+models = [
+  "xai.grok-4.7",
+  "openai.gpt-5.6-sol",
+  "openai.gpt-5.6-terra",
+  "openai.gpt-5.6-luna",
+  "openai.gpt-5.5",
+]
 enabled = true
 priority = 1
 
