@@ -1,7 +1,6 @@
 use crate::theme::THEME;
 use crate::tool_display::{
     format_tool_detail, humanize_provider_error, summarize_tool_output,
-    TOOL_CARD_COLLAPSE_THRESHOLD,
 };
 use anyhow::Result;
 use forge_core::{
@@ -768,20 +767,23 @@ pub enum ClickType {
     Triple,
 }
 
-/// A tool call rendered as a card in the transcript. The body (result) can be
-/// collapsed to a single line; the header glyph shows ▾ expanded / ▸ collapsed.
+/// A tool call rendered as a card in the transcript. Detail is stored on the
+/// card (not dumped into `output_text`) so the default view stays one line.
+/// The header glyph shows ▾ expanded / ▸ collapsed.
 #[derive(Debug, Clone)]
 struct ToolCard {
     /// Byte offset of the header glyph in `output_text`.
     header_start: usize,
     /// Byte offset just past the header text (before its trailing newline).
     header_end: usize,
-    /// Byte offset where the body (result) begins.
+    /// Byte offset where detail would be injected (right after the header line).
     body_start: usize,
-    /// Byte offset just past the body (exclusive).
+    /// Exclusive end of any in-transcript body (usually equals `body_start`).
     body_end: usize,
     /// One-line summary used in the collapsed placeholder.
     summary: String,
+    /// Full tool output kept off the main transcript until expanded.
+    detail: String,
     collapsed: bool,
     is_error: bool,
     completed: bool,
@@ -834,6 +836,8 @@ pub struct TuiApp {
     pub show_help: bool,
     available_models: Vec<String>,
     show_model_picker: bool,
+    /// Model in effect when the picker opened (Esc restores this).
+    model_picker_original: Option<String>,
     model_picker_index: usize,
 
     // NEW FIELDS FOR TEXT SELECTION AND MOUSE
@@ -906,6 +910,7 @@ impl TuiApp {
             show_help: false,
             available_models,
             show_model_picker: false,
+            model_picker_original: None,
             model_picker_index,
             last_output_area: std::cell::Cell::new(Rect::default()),
             selection: None,
@@ -953,8 +958,22 @@ impl TuiApp {
     }
 
     fn normalize_trailing_newlines(&mut self) {
+        let before = self.output_text.len();
         self.output_text = self.output_text.trim_end().to_string();
         self.output_text.push('\n');
+        let after = self.output_text.len();
+        if after == before {
+            return;
+        }
+        // trim_end only removes a suffix, so clamp card offsets that pointed past
+        // the new end (keeps collapse/expand mapping valid).
+        let max = after;
+        for card in &mut self.tool_cards {
+            card.header_start = card.header_start.min(max);
+            card.header_end = card.header_end.min(max);
+            card.body_start = card.body_start.min(max);
+            card.body_end = card.body_end.min(max);
+        }
     }
 
     pub fn push_output(&mut self, text: &str, _style: Style) {
@@ -1089,15 +1108,15 @@ impl TuiApp {
             .line_count(width as u16) as usize
     }
 
-    /// Build a folded copy of the transcript: every collapsed tool-card body is
-    /// replaced by a single placeholder line. Returns the folded string plus the
-    /// region list used to translate folded byte offsets back to `output_text`.
+    /// Build the displayed transcript. Collapsed tool detail stays off
+    /// `output_text` and is shown as a one-line placeholder; expanded cards
+    /// inject their stored detail under the header.
     fn fold(&self) -> (String, Vec<FoldRegion>) {
         let mut folded = String::with_capacity(self.output_text.len());
         let mut regions = Vec::new();
         let mut last = 0usize;
         for card in self.tool_cards.iter() {
-            if !card.completed || !card.collapsed {
+            if !card.completed {
                 continue;
             }
             let body_start = char_boundary_at_or_before(&self.output_text, card.body_start);
@@ -1106,28 +1125,28 @@ impl TuiApp {
                 continue;
             }
             folded.push_str(&self.output_text[last..body_start]);
-            let fs = folded.len();
-            let line_count = self.output_text[body_start..body_end]
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .count();
-            // Never show empty expanders ("0 lines").
-            if line_count == 0 {
+            if card.detail.trim().is_empty() {
                 last = body_end;
                 continue;
             }
-            let placeholder = if card.summary.is_empty() {
-                format!("  ··· {line_count} lines · click header to expand")
+            let fs = folded.len();
+            if card.collapsed {
+                let placeholder = if card.summary.is_empty() {
+                    "  ··· click header to expand".to_string()
+                } else {
+                    format!("  ··· {} · click header to expand", card.summary)
+                };
+                folded.push_str(&placeholder);
+                regions.push(FoldRegion {
+                    folded_start: fs,
+                    folded_end: fs + placeholder.len(),
+                    orig_start: body_start,
+                    orig_end: body_end,
+                });
             } else {
-                format!("  ··· {} · click header to expand", card.summary)
-            };
-            folded.push_str(&placeholder);
-            regions.push(FoldRegion {
-                folded_start: fs,
-                folded_end: fs + placeholder.len(),
-                orig_start: body_start,
-                orig_end: body_end,
-            });
+                folded.push_str(card.detail.trim_end());
+            }
+            folded.push('\n');
             last = body_end;
         }
         if last < self.output_text.len() {
@@ -1171,7 +1190,7 @@ impl TuiApp {
     fn toggle_tool_card_at(&mut self, char_idx: usize) -> bool {
         let target = self.tool_cards.iter().position(|c| {
             c.completed
-                && c.body_end > c.body_start
+                && !c.detail.trim().is_empty()
                 && char_idx >= c.header_start
                 && char_idx < c.header_end
         });
@@ -1543,20 +1562,24 @@ impl TuiApp {
             && row < area.y.saturating_add(area.height)
     }
 
-    pub fn open_model_picker(&mut self) {
-        if self.available_models.len() <= 1 {
-            return;
+    pub fn open_model_picker(&mut self) -> bool {
+        if self.available_models.is_empty() {
+            return false;
         }
+        self.model_picker_original = Some(self.model.clone());
         self.model_picker_index = self.current_model_index();
         self.show_model_picker = true;
         self.show_help = false;
+        true
     }
 
     pub fn close_model_picker(&mut self) {
         self.show_model_picker = false;
+        self.model_picker_original = None;
     }
 
-    pub fn cycle_model(&mut self, delta: isize) -> Option<String> {
+    /// Move the highlight in the model picker without applying yet.
+    pub fn move_model_picker(&mut self, delta: isize) -> Option<String> {
         if self.available_models.is_empty() {
             return None;
         }
@@ -1567,6 +1590,14 @@ impl TuiApp {
         let next = (self.model_picker_index as isize + delta).rem_euclid(len) as usize;
         self.model_picker_index = next;
         Some(self.available_models[next].clone())
+    }
+
+    pub fn selected_picker_model(&self) -> Option<String> {
+        self.available_models.get(self.model_picker_index).cloned()
+    }
+
+    pub fn cycle_model(&mut self, delta: isize) -> Option<String> {
+        self.move_model_picker(delta)
     }
 
     /// Cycle permission mode: ask → allow → plan → ask.
@@ -1924,7 +1955,7 @@ impl TuiApp {
         let help_area = centered_rect(60, 70, area);
         let help_text = vec![
             "/help      - Show this help",
-            "/model     - Show or set model (/model gpt-4o)",
+            "/model     - Open model picker (or /model <name>)",
             "/mode      - Set permission mode (/mode ask|allow|plan)",
             "/tools     - List available tools",
             "/new       - Start a fresh session",
@@ -1976,7 +2007,7 @@ impl TuiApp {
         let picker = List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Select Model (Tab/Shift+Tab, Enter/Esc) ")
+                .title(" Select Model (↑/↓ or Tab, Enter apply, Esc cancel) ")
                 .style(Style::default().bg(THEME.surface)),
         );
         frame.render_widget(picker, picker_area);
@@ -2011,27 +2042,12 @@ impl TuiApp {
         }
     }
 
-    /// Push the buffered thought stream into the transcript as a timed one-liner.
-    /// Full reasoning stays out of the default transcript to cut noise.
+    /// Discard buffered model reasoning. Keep the status bar as the only signal
+    /// ("thinking…") so the transcript stays readable.
     fn end_thought_block(&mut self) {
-        let duration = self
-            .thinking_start
-            .take()
-            .map(|t| {
-                let d = t.elapsed().as_secs_f64();
-                format!("{d:.1}s")
-            })
-            .unwrap_or_else(|| "…".into());
-        let thought = std::mem::take(&mut self.current_thought);
+        let _ = self.thinking_start.take();
+        let _ = std::mem::take(&mut self.current_thought);
         self.end_stream();
-        if thought.trim().is_empty() {
-            return;
-        }
-        self.ensure_newline();
-        self.output_text
-            .push_str(&format!("💭 Thought: {duration}\n"));
-        self.normalize_trailing_newlines();
-        self.trim_output_if_needed();
     }
 }
 
@@ -2163,6 +2179,7 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                 body_start,
                 body_end: body_start,
                 summary: String::new(),
+                detail: String::new(),
                 collapsed: false,
                 is_error: false,
                 completed: false,
@@ -2181,10 +2198,8 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                 let detail = format_tool_detail(&output);
                 let detail_lines = detail.lines().filter(|l| !l.trim().is_empty()).count();
                 let mark = if is_error { "✖" } else { "✔" };
-                let collapse = detail_lines > 0
-                    && (detail_lines > TOOL_CARD_COLLAPSE_THRESHOLD
-                        || !is_error
-                        || detail_lines > 1);
+                // Keep detail off the transcript by default; click header to expand.
+                let collapse = detail_lines > 0;
                 let new_header = if collapse {
                     format!("▸ {mark} {name} · {summary}")
                 } else {
@@ -2208,7 +2223,10 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                         card.body_start = (card.body_start as isize + delta).max(0) as usize;
                         card.body_end = card.body_start;
                         card.summary = summary.clone();
+                        card.detail = detail;
                         card.is_error = is_error;
+                        card.collapsed = collapse;
+                        card.completed = true;
                     }
                     for later in app.tool_cards.iter_mut().skip(card_idx + 1) {
                         later.header_start = (later.header_start as isize + delta).max(0) as usize;
@@ -2216,13 +2234,6 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                         later.body_start = (later.body_start as isize + delta).max(0) as usize;
                         later.body_end = (later.body_end as isize + delta).max(0) as usize;
                     }
-                }
-
-                app.output_text.push_str(&detail);
-                if let Some(card) = app.tool_cards.get_mut(card_idx) {
-                    card.completed = true;
-                    card.body_end = app.output_text.len();
-                    card.collapsed = collapse;
                 }
             }
             app.status = if is_error {
@@ -2777,18 +2788,31 @@ pub async fn run_tui(
 
                         if app.show_model_picker {
                             match key.code {
-                                KeyCode::Tab => {
-                                    let delta = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                                        -1
-                                    } else {
-                                        1
-                                    };
-                                    if let Some(model) = app.cycle_model(delta) {
-                                        set_model(&agent, session, &mut app, model);
-                                    }
+                                KeyCode::Up | KeyCode::BackTab => {
+                                    let _ = app.move_model_picker(-1);
                                     continue;
                                 }
-                                KeyCode::Enter | KeyCode::Esc => {
+                                KeyCode::Down | KeyCode::Tab => {
+                                    let _ = app.move_model_picker(1);
+                                    continue;
+                                }
+                                KeyCode::Enter => {
+                                    if let Some(model) = app.selected_picker_model() {
+                                        set_model(&agent, session, &mut app, model.clone());
+                                        app.push_output(
+                                            &format!("Model set to {model}"),
+                                            Style::default().fg(THEME.warning),
+                                        );
+                                    }
+                                    app.close_model_picker();
+                                    continue;
+                                }
+                                KeyCode::Esc => {
+                                    if let Some(original) = app.model_picker_original.clone() {
+                                        if original != app.model {
+                                            set_model(&agent, session, &mut app, original);
+                                        }
+                                    }
                                     app.close_model_picker();
                                     continue;
                                 }
@@ -3292,22 +3316,37 @@ async fn handle_slash_command(
         }
         SlashCommand::Model(args) => {
             if let Some(model) = args {
-                set_model(&agent, session, app, model.clone());
-                app.push_output(
-                    &format!("Model set to {model}"),
-                    Style::default().fg(THEME.warning),
+                if !app.available_models.is_empty()
+                    && !app.available_models.iter().any(|m| m == &model)
+                {
+                    app.push_output(
+                        &format!(
+                            "Unknown model '{model}'. Available: {}",
+                            app.available_models.join(", ")
+                        ),
+                        Style::default().fg(THEME.error),
+                    );
+                } else {
+                    set_model(&agent, session, app, model.clone());
+                    app.push_output(
+                        &format!("Model set to {model}"),
+                        Style::default().fg(THEME.warning),
+                    );
+                }
+            } else if app.open_model_picker() {
+                app.status = format!(
+                    "select model ({}/{})",
+                    app.model_picker_index + 1,
+                    app.available_models.len()
                 );
             } else {
                 app.push_output(
-                    &format!("Current model: {}", app.model),
+                    &format!(
+                        "Current model: {}. No alternate models are configured for this session.",
+                        app.model
+                    ),
                     Style::default().fg(THEME.warning),
                 );
-                if !app.available_models.is_empty() {
-                    app.push_output(
-                        &format!("Available: {}", app.available_models.join(", ")),
-                        Style::default().fg(THEME.text_muted),
-                    );
-                }
             }
         }
         SlashCommand::Mode(args) => {
