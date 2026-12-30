@@ -59,9 +59,62 @@ struct ApiChatRequest<'a> {
     messages: &'a [Message],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [crate::ToolDefinition],
-    temperature: f32,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    /// Legacy OpenAI/compatible limit (Grok, Llama, many local servers).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    /// Required by GPT-5.x / o-series on OCI Generative AI and OpenAI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    /// GPT-5.x Chat Completions + tools require reasoning_effort=none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
     stream: bool,
+}
+
+/// GPT-5.x and o-series reject `max_tokens` and require `max_completion_tokens`.
+fn uses_max_completion_tokens(model: &str) -> bool {
+    let m = model.to_lowercase();
+    m.contains("gpt-5")
+        || m.contains("gpt-4.1")
+        || m.contains("o1")
+        || m.contains("o3")
+        || m.contains("o4-mini")
+        || m.contains("codex")
+}
+
+fn build_api_request<'a>(request: &'a ChatRequest, stream: bool) -> ApiChatRequest<'a> {
+    let use_completion = uses_max_completion_tokens(&request.model);
+    let has_tools = !request.tools.is_empty();
+    ApiChatRequest {
+        model: &request.model,
+        messages: &request.messages,
+        tools: &request.tools,
+        // Some GPT-5 endpoints only accept the default temperature.
+        temperature: if use_completion {
+            None
+        } else {
+            Some(request.temperature)
+        },
+        max_tokens: if use_completion {
+            None
+        } else {
+            Some(request.max_tokens)
+        },
+        max_completion_tokens: if use_completion {
+            Some(request.max_tokens)
+        } else {
+            None
+        },
+        // Without this, OCI GPT-5.x returns 400 when tools are present.
+        reasoning_effort: if use_completion && has_tools {
+            Some("none")
+        } else {
+            None
+        },
+        stream,
+    }
 }
 
 #[derive(Deserialize)]
@@ -138,14 +191,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, ProviderError> {
         let url = self.endpoint_url();
-        let body = ApiChatRequest {
-            model: &request.model,
-            messages: &request.messages,
-            tools: &request.tools,
-            temperature: request.temperature,
-            max_tokens: request.max_tokens,
-            stream: false,
-        };
+        let body = build_api_request(&request, false);
 
         let mut req = self.client.post(&url).json(&body);
         for (name, value) in &self.headers {
@@ -209,14 +255,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         request: ChatRequest,
     ) -> Result<BoxStream<StreamEvent>, ProviderError> {
         let url = self.endpoint_url();
-        let body = ApiChatRequest {
-            model: &request.model,
-            messages: &request.messages,
-            tools: &request.tools,
-            temperature: request.temperature,
-            max_tokens: request.max_tokens,
-            stream: true,
-        };
+        let body = build_api_request(&request, true);
         tracing::debug!(model = %request.model, tool_count = request.tools.len(), message_count = request.messages.len(), "sending streaming chat request");
 
         let mut req = self.client.post(&url).json(&body);
@@ -351,4 +390,83 @@ fn parse_stream_chunk(chunk: StreamChunk) -> Vec<StreamEvent> {
         }));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpt5_models_use_max_completion_tokens() {
+        assert!(uses_max_completion_tokens("openai.gpt-5.6-sol"));
+        assert!(uses_max_completion_tokens("openai.gpt-5.6-terra"));
+        assert!(uses_max_completion_tokens("gpt-5.6-luna"));
+        assert!(uses_max_completion_tokens("openai.gpt-5.3-codex"));
+        assert!(!uses_max_completion_tokens("xai.grok-4.7"));
+        assert!(!uses_max_completion_tokens("llama3.2"));
+    }
+
+    #[test]
+    fn api_request_omits_max_tokens_for_gpt5() {
+        let request = ChatRequest {
+            model: "openai.gpt-5.6-sol".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: 0.2,
+            max_tokens: 1024,
+            stream: false,
+        };
+        let body = build_api_request(&request, false);
+        let json = serde_json::to_value(&body).unwrap();
+        assert!(json.get("max_tokens").is_none());
+        assert_eq!(json.get("max_completion_tokens").and_then(|v| v.as_u64()), Some(1024));
+        assert!(json.get("temperature").is_none());
+        assert!(json.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn api_request_sets_reasoning_none_when_gpt5_has_tools() {
+        let request = ChatRequest {
+            model: "openai.gpt-5.6-terra".into(),
+            messages: vec![],
+            tools: vec![crate::ToolDefinition {
+                tool_type: "function".into(),
+                function: crate::FunctionDefinition {
+                    name: "shell".into(),
+                    description: "run".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            }],
+            temperature: 0.2,
+            max_tokens: 1024,
+            stream: false,
+        };
+        let body = build_api_request(&request, false);
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            json.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn api_request_keeps_max_tokens_for_grok() {
+        let request = ChatRequest {
+            model: "xai.grok-4.7".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: 0.2,
+            max_tokens: 1024,
+            stream: false,
+        };
+        let body = build_api_request(&request, false);
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json.get("max_tokens").and_then(|v| v.as_u64()), Some(1024));
+        assert!(json.get("max_completion_tokens").is_none());
+        let temp = json
+            .get("temperature")
+            .and_then(|v| v.as_f64())
+            .expect("temperature present");
+        assert!((temp - 0.2).abs() < 1e-6);
+    }
 }

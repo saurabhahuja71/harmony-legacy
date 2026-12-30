@@ -52,6 +52,7 @@ impl Tool for GrepTool {
         let mut matches = Vec::new();
         for entry in walkdir::WalkDir::new(&resolved)
             .into_iter()
+            .filter_entry(|e| !is_skipped_dir(e))
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
         {
@@ -142,6 +143,7 @@ impl Tool for GlobSearchTool {
         for entry in glob::glob(&full_pattern)
             .map_err(|e| ToolError::InvalidArgs(e.to_string()))?
             .filter_map(|e| e.ok())
+            .filter(|p| !path_has_skipped_component(p))
             .take(200)
         {
             let rel = entry
@@ -158,4 +160,28 @@ impl Tool for GlobSearchTool {
             is_error: false,
         })
     }
+}
+
+fn is_skipped_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".harmony" | ".forge" | "__pycache__" | ".venv"
+    )
+}
+
+fn is_skipped_dir(entry: &walkdir::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .map(is_skipped_dir_name)
+        .unwrap_or(false)
+}
+
+fn path_has_skipped_component(path: &std::path::Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .map(is_skipped_dir_name)
+            .unwrap_or(false)
+    })
 }

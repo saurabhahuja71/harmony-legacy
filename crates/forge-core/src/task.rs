@@ -14,6 +14,13 @@ pub enum TaskStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    CodeChange,
+    GitlabInvestigation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum CriterionStatus {
     Pending,
     Satisfied,
@@ -50,6 +57,8 @@ pub struct RecoveryAttempt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRunState {
     pub goal: String,
+    #[serde(default = "default_task_kind")]
+    pub kind: TaskKind,
     pub status: TaskStatus,
     pub criteria: Vec<TaskCriterion>,
     pub evidence: Vec<Evidence>,
@@ -64,10 +73,19 @@ pub struct TaskRunState {
     pub consecutive_no_progress_turns: u32,
 }
 
+fn default_task_kind() -> TaskKind {
+    TaskKind::CodeChange
+}
+
 impl TaskRunState {
+    pub fn is_gitlab_investigation(&self) -> bool {
+        self.kind == TaskKind::GitlabInvestigation
+    }
+
     pub fn code_change(goal: String) -> Self {
         Self {
             goal,
+            kind: TaskKind::CodeChange,
             status: TaskStatus::Active,
             criteria: [
                 ("inspect", "Inspect the relevant code before changing it"),
@@ -123,6 +141,7 @@ impl TaskRunState {
     pub fn gitlab(goal: String) -> Self {
         Self {
             goal,
+            kind: TaskKind::GitlabInvestigation,
             status: TaskStatus::Active,
             criteria: [
                 (
@@ -207,6 +226,7 @@ mod tests {
     #[test]
     fn code_change_task_requires_inspection_edit_diff_and_verification() {
         let mut task = TaskRunState::code_change("fix the test".into());
+        assert!(!task.is_gitlab_investigation());
         for id in ["inspect", "edit", "diff"] {
             task.satisfy(id, "tool", "evidence".into());
         }
@@ -215,6 +235,13 @@ mod tests {
         task.satisfy("verify", "shell", "test passed".into());
         task.complete();
         assert_eq!(task.status, TaskStatus::Complete);
+    }
+
+    #[test]
+    fn gitlab_task_is_marked_as_investigation() {
+        let task = TaskRunState::gitlab("investigate pipeline".into());
+        assert!(task.is_gitlab_investigation());
+        assert!(task.criteria.iter().any(|c| c.id == "credential"));
     }
 
     #[test]
