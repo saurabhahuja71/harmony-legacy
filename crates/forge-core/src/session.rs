@@ -1,3 +1,4 @@
+use crate::long_running::LongRunningGoal;
 use crate::task::TaskRunState;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -17,6 +18,9 @@ pub struct Session {
     pub todos: Vec<TodoItem>,
     #[serde(default)]
     pub task: Option<TaskRunState>,
+    /// Durable poll/fix loop; survives turns, resume, and summarization.
+    #[serde(default)]
+    pub long_running_goal: Option<LongRunningGoal>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub total_tokens: u64,
@@ -55,6 +59,7 @@ impl Session {
             messages: Vec::new(),
             todos: Vec::new(),
             task: None,
+            long_running_goal: None,
             created_at: now,
             updated_at: now,
             total_tokens: 0,
