@@ -1,9 +1,10 @@
-use crate::{Tool, ToolError, ToolResult};
+use crate::{analyze::analyze_failure_text, Tool, ToolError, ToolResult};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{env, fs};
 
-const MAX_TRACE: usize = 8192;
+// Keep enough complete trace to find the first actionable error, but never render it raw.
+const MAX_TRACE: usize = 1_048_576;
 
 fn tokens_from_bashrc(names: &[String]) -> Vec<String> {
     let Some(home) = env::var_os("HOME") else {
@@ -209,38 +210,32 @@ impl Tool for GitlabInvestigateTool {
                         if body.len() > MAX_TRACE {
                             body = body[body.len() - MAX_TRACE..].to_string()
                         }
-                        let relevant = body
-                            .lines()
-                            .filter(|line| {
-                                let lower = line.to_ascii_lowercase();
-                                lower.contains("error")
-                                    || lower.contains("failed")
-                                    || lower.contains("timed out")
-                                    || lower.contains("terminated")
-                                    || lower.contains("timeout")
-                            })
-                            .collect::<Vec<_>>();
-                        let summary = if relevant.is_empty() {
-                            body.lines()
-                                .rev()
-                                .take(5)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect::<Vec<_>>()
-                                .join("\\n")
-                        } else {
-                            relevant
-                                .into_iter()
-                                .rev()
-                                .take(5)
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .rev()
-                                .collect::<Vec<_>>()
-                                .join("\\n")
-                        };
-                        lines.push(format!("failure_evidence {jid}: {summary}"))
+                        let analysis = analyze_failure_text(&body, 5);
+                        match analysis["status"].as_str().unwrap_or("inconclusive") {
+                            "root_cause_candidate" => {
+                                let root = analysis["first_meaningful_error"]
+                                    .as_str()
+                                    .unwrap_or("unknown");
+                                let context = analysis["context"]
+                                    .as_array()
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(|item| item.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" | ")
+                                    })
+                                    .unwrap_or_default();
+                                lines.push(format!("root_cause {jid}: {root}"));
+                                lines.push(format!("root_cause_context {jid}: {context}"));
+                            }
+                            _ => lines.push(format!(
+                                "root_cause {jid}: inconclusive; {}",
+                                analysis["missing_evidence"]
+                                    .as_str()
+                                    .unwrap_or("inspect the complete job trace or artifacts")
+                            )),
+                        }
                     }
                     Ok(r) => lines.push(format!("trace_blocked {jid}: {}", r.status())),
                     Err(_) => lines.push(format!("trace_blocked {jid}: request failed")),
