@@ -106,6 +106,7 @@ impl ToolRegistry {
             )));
         }
 
+        registry.register(Arc::new(super::analyze::AnalyzeFailureTool));
         registry.register(Arc::new(super::gitlab::CredentialStatusTool));
         registry.register(Arc::new(super::gitlab::GitlabInvestigateTool));
         registry.register(Arc::new(super::gitlab::GitlabMergeRequestStatusTool));

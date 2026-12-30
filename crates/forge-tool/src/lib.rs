@@ -41,6 +41,7 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, arguments: Value) -> Result<ToolResult, ToolError>;
 }
 
+pub mod analyze;
 pub mod file;
 pub mod git;
 pub mod gitlab;
