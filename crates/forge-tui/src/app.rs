@@ -3,6 +3,7 @@ use crate::tool_display::{
     format_tool_detail, humanize_provider_error, summarize_tool_output, TOOL_STATUS_VISIBLE_MAX,
 };
 use anyhow::Result;
+use chrono::Utc;
 use forge_core::{
     Agent, AgentEvent, ApprovalGate, Interactivity, OptionsGate, Session, SessionStore, TodoItem,
 };
@@ -886,6 +887,8 @@ pub struct TuiApp {
     total_cost: f64,
     side_area: Cell<Rect>,
     options_area: Cell<Rect>,
+    /// When set, the event loop auto-starts the next long-running poll cycle.
+    next_poll_at: Option<Instant>,
 }
 
 struct InFlight {
@@ -953,6 +956,7 @@ impl TuiApp {
             total_cost: 0.0,
             side_area: std::cell::Cell::new(Rect::default()),
             options_area: std::cell::Cell::new(Rect::default()),
+            next_poll_at: None,
         }
     }
 
@@ -2051,7 +2055,7 @@ impl TuiApp {
         } else if self.streaming {
             " Ctrl+Q: quit · Esc/Ctrl+C: stop · F6/F8: mouse · Shift+Tab: perm · mouse wheel: scroll · click tool header: expand/collapse "
         } else {
-            " Enter: send · Enter×2 while busy: run queue now · Shift+Enter: newline · Ctrl+Q: quit · /help "
+            " Enter: send · Enter×2 while busy: run queue now · /goal · /stop poll · Shift+Enter: newline · Ctrl+Q: quit · /help "
         };
 
         let total = format_number(self.tokens_total);
@@ -2108,6 +2112,8 @@ impl TuiApp {
             "/workspace - Toggle workspace path restriction",
             "/resume    - Resume last session",
             "/skills    - List loaded skills",
+            "/goal      - Show long-running poll/fix goal status",
+            "/stop      - Cancel long-running poll/fix loop",
             "/quit      - Exit",
             "/exit      - Exit",
         ];
@@ -2533,6 +2539,42 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
     false
 }
 
+fn refresh_long_running_status(app: &mut TuiApp, session: &Session) {
+    if let Some(goal) = &session.long_running_goal {
+        app.status = goal.status_line(Utc::now());
+    }
+}
+
+/// Schedule the next automatic poll cycle when a durable goal is still active.
+fn schedule_long_running_poll(session: &mut Session, app: &mut TuiApp) {
+    app.next_poll_at = None;
+    let Some(goal) = session.long_running_goal.as_mut() else {
+        return;
+    };
+    let now = Utc::now();
+    if goal.cancelled {
+        app.status = goal.status_line(now);
+        return;
+    }
+    if goal.is_expired(now) {
+        app.status = goal.status_line(now);
+        app.push_output(
+            &format!("⏱ Long-running goal ended ({})", goal.status_line(now)),
+            Style::default().fg(THEME.text_muted),
+        );
+        return;
+    }
+    if app.pending_options.is_some() || app.pending_approval.is_some() {
+        goal.paused = true;
+        app.status = goal.status_line(now);
+        return;
+    }
+    goal.paused = false;
+    app.status = goal.status_line(now);
+    app.next_poll_at =
+        Some(Instant::now() + std::time::Duration::from_secs(goal.poll_interval_secs.max(30)));
+}
+
 async fn finish_inflight(
     app: &mut TuiApp,
     session: &mut Session,
@@ -2730,6 +2772,8 @@ pub async fn run_tui(
     // single-worker / contended runtimes, which made the UI appear hung.
     let mut events = EventStream::new();
     let mut should_quit = false;
+    // Resume an active durable goal from a restored session.
+    schedule_long_running_poll(session, &mut app);
 
     let mut current_mouse_state = app.mouse_enabled;
     if current_mouse_state {
@@ -2768,6 +2812,7 @@ pub async fn run_tui(
                     },
                 )
                 .await;
+                schedule_long_running_poll(session, &mut app);
                 // Drain one queued user prompt. Slash commands should not be
                 // here (they run immediately), but guard anyway.
                 while let Some(prompt) = queued_prompts.pop_front() {
@@ -3537,6 +3582,50 @@ pub async fn run_tui(
             _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
                 app.frame = app.frame.wrapping_add(1);
             }
+            _ = async {
+                match app.next_poll_at {
+                    Some(deadline) => {
+                        tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // Fire only when idle and not waiting on the user.
+                if in_flight.is_none()
+                    && app.pending_options.is_none()
+                    && app.pending_approval.is_none()
+                    && queued_prompts.is_empty()
+                {
+                    let prompt = session
+                        .long_running_goal
+                        .as_ref()
+                        .filter(|g| g.is_active(Utc::now()))
+                        .map(|g| g.next_poll_prompt());
+                    if let Some(prompt) = prompt {
+                        app.next_poll_at = None;
+                        start_prompt_turn(
+                            &mut app,
+                            &agent,
+                            session,
+                            prompt,
+                            &mut in_flight,
+                            &mut approval_resp_tx,
+                            &mut options_resp_tx,
+                        );
+                    } else {
+                        schedule_long_running_poll(session, &mut app);
+                    }
+                } else {
+                    // Busy / blocked: reschedule once free (finish_inflight also schedules).
+                    if app.pending_options.is_some() || app.pending_approval.is_some() {
+                        if let Some(goal) = session.long_running_goal.as_mut() {
+                            goal.paused = true;
+                            app.status = goal.status_line(Utc::now());
+                        }
+                        app.next_poll_at = None;
+                    }
+                }
+            }
         }
     }
 
@@ -3833,6 +3922,48 @@ async fn handle_slash_command(
                 app.push_output(
                     &format!("Compacted session (dropped {dropped} oldest messages)"),
                     Style::default().fg(THEME.warning),
+                );
+            }
+        }
+        SlashCommand::Stop => {
+            app.next_poll_at = None;
+            if let Some(goal) = session.long_running_goal.as_mut() {
+                goal.cancelled = true;
+                goal.paused = false;
+                let line = goal.status_line(Utc::now());
+                app.status = line.clone();
+                app.push_output(
+                    &format!("⏹ {line}"),
+                    Style::default().fg(THEME.warning),
+                );
+            } else {
+                app.push_output(
+                    "No active long-running poll/fix goal",
+                    Style::default().fg(THEME.text_muted),
+                );
+            }
+            let _ = store.save(session);
+        }
+        SlashCommand::Goal => {
+            refresh_long_running_status(app, session);
+            if let Some(goal) = &session.long_running_goal {
+                app.push_output(
+                    &format!(
+                        "🎯 {}\n   criteria: {}\n   interval: {}s · ends {} UTC · cycle {}\n   paused={} cancelled={}",
+                        goal.goal.chars().take(200).collect::<String>(),
+                        goal.success_criteria,
+                        goal.poll_interval_secs,
+                        goal.ends_at.format("%Y-%m-%d %H:%M"),
+                        goal.cycle,
+                        goal.paused,
+                        goal.cancelled,
+                    ),
+                    Style::default().fg(THEME.info),
+                );
+            } else {
+                app.push_output(
+                    "No long-running goal on this session. Ask to poll/keep fixing for N hours to start one.",
+                    Style::default().fg(THEME.text_muted),
                 );
             }
         }

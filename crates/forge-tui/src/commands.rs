@@ -13,6 +13,10 @@ pub enum SlashCommand {
     Todo(Vec<String>),
     Resume,
     Skills,
+    /// Cancel an active long-running poll/fix goal.
+    Stop,
+    /// Show long-running goal status.
+    Goal,
     Quit,
     ToggleMouse,
     ToggleWorkspaceRestriction,
@@ -59,6 +63,8 @@ impl SlashCommand {
             }
             "resume" => SlashCommand::Resume,
             "skills" => SlashCommand::Skills,
+            "stop" => SlashCommand::Stop,
+            "goal" | "poll" => SlashCommand::Goal,
             "toggle-mouse" | "mouse" => SlashCommand::ToggleMouse,
             "workspace" | "toggle-workspace" => SlashCommand::ToggleWorkspaceRestriction,
             "quit" | "exit" => SlashCommand::Quit,
@@ -93,6 +99,13 @@ mod tests {
     fn parses_exit_command() {
         assert!(matches!(SlashCommand::parse("/exit"), SlashCommand::Quit));
         assert!(matches!(SlashCommand::parse("/quit"), SlashCommand::Quit));
+    }
+
+    #[test]
+    fn parses_stop_and_goal() {
+        assert!(matches!(SlashCommand::parse("/stop"), SlashCommand::Stop));
+        assert!(matches!(SlashCommand::parse("/goal"), SlashCommand::Goal));
+        assert!(matches!(SlashCommand::parse("/poll"), SlashCommand::Goal));
     }
 
     #[test]
