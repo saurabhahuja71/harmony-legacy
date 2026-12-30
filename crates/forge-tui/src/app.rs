@@ -246,6 +246,89 @@ fn render_code_line(
     Line::from(spans)
 }
 
+/// Split plain text so `http(s)://...` URLs render in link style (blue + underline).
+fn push_text_with_urls(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    fg: Color,
+    bg: Option<Color>,
+    modifier: Modifier,
+    abs_start: usize,
+    sel_start: usize,
+    sel_end: usize,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut plain_start = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let is_url = rest.starts_with("https://") || rest.starts_with("http://");
+        if is_url {
+            if i > plain_start {
+                push_segment(
+                    spans,
+                    &text[plain_start..i],
+                    fg,
+                    bg,
+                    modifier,
+                    abs_start + plain_start,
+                    sel_start,
+                    sel_end,
+                );
+            }
+            let mut end = i;
+            while end < bytes.len() {
+                let c = bytes[end] as char;
+                // Stop at whitespace or common trailing punctuation.
+                if c.is_whitespace() || matches!(c, ')' | ']' | '}' | '<' | '"' | '\'') {
+                    break;
+                }
+                // Trim a single trailing .,;: if present after the loop via peek.
+                end += 1;
+            }
+            while end > i {
+                let last = bytes[end - 1] as char;
+                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            if end > i {
+                push_segment(
+                    spans,
+                    &text[i..end],
+                    THEME.link,
+                    None,
+                    Modifier::UNDERLINED,
+                    abs_start + i,
+                    sel_start,
+                    sel_end,
+                );
+                plain_start = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if plain_start < text.len() {
+        push_segment(
+            spans,
+            &text[plain_start..],
+            fg,
+            bg,
+            modifier,
+            abs_start + plain_start,
+            sel_start,
+            sel_end,
+        );
+    }
+}
+
 fn parse_line_markdown(
     line_str: &str,
     base_idx: usize,
@@ -278,16 +361,30 @@ fn parse_line_markdown(
 
     let mut append_styled =
         |text: &str, fg: Color, bg: Option<Color>, modifier: Modifier, start_rel_offset: usize| {
-            push_segment(
-                &mut spans,
-                text,
-                fg,
-                bg,
-                modifier,
-                base_idx + start_rel_offset,
-                sel_start,
-                sel_end,
-            );
+            // URLs get distinct link styling unless we are already inside inline code.
+            if bg.is_none() && (text.contains("https://") || text.contains("http://")) {
+                push_text_with_urls(
+                    &mut spans,
+                    text,
+                    fg,
+                    bg,
+                    modifier,
+                    base_idx + start_rel_offset,
+                    sel_start,
+                    sel_end,
+                );
+            } else {
+                push_segment(
+                    &mut spans,
+                    text,
+                    fg,
+                    bg,
+                    modifier,
+                    base_idx + start_rel_offset,
+                    sel_start,
+                    sel_end,
+                );
+            }
         };
 
     if is_indicator {
@@ -3208,5 +3305,34 @@ async fn handle_ssh_command(args: Vec<String>, app: &mut TuiApp, mgr: &forge_ssh
                 Style::default().fg(THEME.error),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_are_split_into_link_spans() {
+        let mut spans = Vec::new();
+        push_text_with_urls(
+            &mut spans,
+            "see https://example.com/path and done",
+            THEME.text,
+            None,
+            Modifier::empty(),
+            0,
+            0,
+            0,
+        );
+        assert!(spans.len() >= 3);
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "see https://example.com/path and done");
+        let link = spans
+            .iter()
+            .find(|s| s.content.contains("https://example.com/path"))
+            .expect("url span");
+        assert_eq!(link.style.fg, Some(THEME.link));
+        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
     }
 }
