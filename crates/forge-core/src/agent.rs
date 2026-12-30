@@ -303,6 +303,7 @@ impl Agent {
             });
         }
 
+        sanitize_tool_history(&mut session.messages);
         session.messages.push(Message::User {
             content: user_message.clone(),
         });
@@ -408,10 +409,9 @@ impl Agent {
 {output}"
                 )
             };
-            session.messages.push(Message::Tool {
-                tool_call_id: "gitlab_investigate_failed_jobs".into(),
-                content: output,
-            });
+            // This deterministic workflow did not originate from an LLM tool call.
+            // Persist only the synthesized assistant report; an orphan Tool message would
+            // violate OpenAI-compatible provider protocol on the next turn.
             session.messages.push(Message::Assistant {
                 content: Some(report.clone()),
                 tool_calls: None,
@@ -1301,4 +1301,20 @@ fn redact_secrets(text: &str) -> String {
     let token = regex::Regex::new(r"(?:glpat-|ghp_|github_pat_)[A-Za-z0-9_\-]{8,}")
         .expect("valid token regex");
     token.replace_all(text, "[REDACTED_SECRET]").into_owned()
+}
+
+fn sanitize_tool_history(messages: &mut Vec<Message>) {
+    use std::collections::HashSet;
+    let mut valid = HashSet::new();
+    messages.retain(|message| match message {
+        Message::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } => {
+            valid.extend(calls.iter().map(|call| call.id.clone()));
+            true
+        }
+        Message::Tool { tool_call_id, .. } => valid.contains(tool_call_id),
+        _ => true,
+    });
 }
