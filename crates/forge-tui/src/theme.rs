@@ -30,6 +30,8 @@ pub struct Theme {
     pub warning: Color,
     pub error: Color,
     pub info: Color,
+    /// Clickable-looking links / URLs in chat output.
+    pub link: Color,
     /// Secondary accent (parallel tool output, misc emphasis).
     pub accent_alt: Color,
     /// Text color placed on top of an accent-colored background (picker selection).
@@ -63,6 +65,7 @@ pub static THEME: Theme = Theme {
     warning: Color::Yellow,
     error: Color::Red,
     info: Color::Blue,
+    link: Color::Rgb(100, 180, 255),
     accent_alt: Color::Magenta,
     on_accent: Color::Black,
     code_bg: Color::Rgb(28, 28, 36),
