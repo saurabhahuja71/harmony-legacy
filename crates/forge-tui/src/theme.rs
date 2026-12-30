@@ -47,6 +47,10 @@ pub struct Theme {
     pub tool_bg: Color,
     /// Overlay header background.
     pub header_bg: Color,
+    /// Dim scrim behind centered modals (options / help).
+    pub overlay: Color,
+    /// Solid fill for modal dialogs (must differ from background).
+    pub modal_bg: Color,
 }
 
 /// Default theme — matches the classic look.
@@ -76,4 +80,6 @@ pub static THEME: Theme = Theme {
     thought_bg: Color::Rgb(25, 25, 32),
     tool_bg: Color::Rgb(22, 22, 28),
     header_bg: Color::Rgb(30, 30, 40),
+    overlay: Color::Rgb(12, 12, 18),
+    modal_bg: Color::Rgb(28, 32, 48),
 };
