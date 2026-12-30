@@ -1931,7 +1931,7 @@ impl TuiApp {
         } else if self.streaming {
             " Ctrl+Q: quit · Esc/Ctrl+C: stop · F6/F8: mouse · Shift+Tab: perm · mouse wheel: scroll · click tool header: expand/collapse "
         } else {
-            " Enter: send · Shift+Enter: newline · ↑/↓: history · Shift+Tab: perm · Ctrl+T: todos · F6/F8: mouse · Ctrl+Q: quit · /help "
+            " Enter: send · Enter×2 while busy: run queue now · Shift+Enter: newline · Ctrl+Q: quit · /help "
         };
 
         let total = format_number(self.tokens_total);
@@ -2451,6 +2451,42 @@ async fn finish_inflight(
     app.end_stream();
 }
 
+/// Pop the next non-slash queued user prompt (slash commands are skipped here).
+fn take_next_user_prompt(queued: &mut VecDeque<String>) -> Option<String> {
+    while let Some(prompt) = queued.pop_front() {
+        if !prompt.starts_with('/') {
+            return Some(prompt);
+        }
+        // Slash commands should not sit in the queue; drop stale ones.
+    }
+    None
+}
+
+fn start_prompt_turn(
+    app: &mut TuiApp,
+    agent: &std::sync::Arc<Agent>,
+    session: &Session,
+    prompt: String,
+    in_flight: &mut Option<InFlight>,
+    approval_resp_tx: &mut Option<UnboundedSender<bool>>,
+    options_resp_tx: &mut Option<UnboundedSender<String>>,
+) {
+    app.end_stream();
+    app.ensure_newline();
+    app.output_text.push_str("> ");
+    app.output_text.push_str(&prompt);
+    app.output_text.push('\n');
+    app.status = "thinking...".into();
+    app.streaming = true;
+    *in_flight = Some(start_inflight(
+        agent,
+        session,
+        prompt,
+        approval_resp_tx,
+        options_resp_tx,
+    ));
+}
+
 /// Abort any in-flight turn, drop the queue, save, and mark quit.
 async fn abort_and_quit(
     app: &mut TuiApp,
@@ -2601,19 +2637,15 @@ pub async fn run_tui(
                         }
                         continue;
                     }
-                    app.ensure_newline();
-                    app.output_text.push_str("> ");
-                    app.output_text.push_str(&prompt);
-                    app.output_text.push('\n');
-                    app.status = "thinking...".into();
-                    app.streaming = true;
-                    in_flight = Some(start_inflight(
+                    start_prompt_turn(
+                        &mut app,
                         &agent,
                         session,
                         prompt,
+                        &mut in_flight,
                         &mut approval_resp_tx,
                         &mut options_resp_tx,
-                    ));
+                    );
                     break;
                 }
                 // Resync ratatui's diff buffer if anything wrote to the tty mid-turn.
@@ -3160,7 +3192,38 @@ pub async fn run_tui(
                                 app.input.clear();
                                 app.input_cursor_idx = 0;
                                 app.input_selection_start = None;
+
+                                // Double Enter while busy: empty Enter bumps the queue
+                                // (abort current turn and run the queued prompt now).
                                 if input.is_empty() {
+                                    if in_flight.is_some() && !queued_prompts.is_empty() {
+                                        if let Some(running) = in_flight.take() {
+                                            finish_inflight(
+                                                &mut app,
+                                                session,
+                                                store,
+                                                running,
+                                                true,
+                                                UiChannels {
+                                                    approval: &mut approval_resp_tx,
+                                                    options: &mut options_resp_tx,
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                        if let Some(prompt) = take_next_user_prompt(&mut queued_prompts)
+                                        {
+                                            start_prompt_turn(
+                                                &mut app,
+                                                &agent,
+                                                session,
+                                                prompt,
+                                                &mut in_flight,
+                                                &mut approval_resp_tx,
+                                                &mut options_resp_tx,
+                                            );
+                                        }
+                                    }
                                     continue;
                                 }
 
@@ -3202,27 +3265,21 @@ pub async fn run_tui(
                                 if in_flight.is_some() {
                                     queued_prompts.push_back(input);
                                     app.status = format!(
-                                        "queued ({}) — waiting for current turn",
+                                        "queued ({}) — Enter again to run now",
                                         queued_prompts.len()
                                     );
                                     continue;
                                 }
 
-                                app.end_stream();
-                                app.ensure_newline();
-                                app.output_text.push_str("> ");
-                                app.output_text.push_str(&input);
-                                app.output_text.push('\n');
-                                app.status = "thinking...".into();
-
-                                app.streaming = true;
-                                in_flight = Some(start_inflight(
+                                start_prompt_turn(
+                                    &mut app,
                                     &agent,
                                     session,
                                     input,
+                                    &mut in_flight,
                                     &mut approval_resp_tx,
                                     &mut options_resp_tx,
-                                ));
+                                );
                             }
                             KeyCode::Up => {
                                 if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -3702,6 +3759,18 @@ mod tests {
             short_tool_args_hint("grep", grep),
             "operator_setup_watch_namespace_csv"
         );
+    }
+
+    #[test]
+    fn take_next_user_prompt_skips_slash_commands() {
+        let mut q = VecDeque::from([
+            "/model".to_string(),
+            "fix the bug".to_string(),
+            "/help".to_string(),
+        ]);
+        assert_eq!(take_next_user_prompt(&mut q).as_deref(), Some("fix the bug"));
+        assert!(take_next_user_prompt(&mut q).is_none());
+        assert!(q.is_empty());
     }
 
     #[test]
