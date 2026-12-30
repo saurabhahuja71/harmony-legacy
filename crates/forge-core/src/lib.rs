@@ -11,4 +11,4 @@ pub use events::AgentEvent;
 pub use hooks::{HookContext, HookPhase, HookRegistry};
 pub use session::{Session, SessionStore, TodoItem};
 
-pub use task::{CriterionStatus, TaskRunState, TaskStatus};
+pub use task::{CriterionStatus, TaskKind, TaskRunState, TaskStatus};
