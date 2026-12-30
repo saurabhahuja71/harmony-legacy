@@ -307,6 +307,44 @@ impl Agent {
             content: user_message.clone(),
         });
         session.set_title_from_message(&user_message);
+        if is_gitlab_merge_request_request(&user_message) {
+            let url = extract_gitlab_url(&user_message)
+                .unwrap_or_default()
+                .to_string();
+            let result = self
+                .tools
+                .execute(
+                    "gitlab_merge_request_status",
+                    serde_json::json!({"url": url}),
+                )
+                .await;
+            let (output, is_error) = match result {
+                Ok(value) => (value.output, value.is_error),
+                Err(error) => (format!("blocked: {error}"), true),
+            };
+            emit(AgentEvent::ToolCallStart {
+                name: "gitlab_merge_request_status".into(),
+                arguments: "{redacted}".into(),
+            });
+            emit(AgentEvent::ToolCallEnd {
+                name: "gitlab_merge_request_status".into(),
+                output: if is_error {
+                    "GitLab merge-request lookup blocked.".into()
+                } else {
+                    "GitLab merge-request lookup completed.".into()
+                },
+                is_error,
+            });
+            session.messages.push(Message::Assistant {
+                content: Some(output.clone()),
+                tool_calls: None,
+            });
+            session.touch();
+            emit(AgentEvent::ContentDelta { text: output });
+            emit(AgentEvent::Done);
+            return Ok(());
+        }
+
         if is_gitlab_failure_request(&user_message) {
             let url = extract_gitlab_url(&user_message)
                 .unwrap_or_default()
@@ -482,7 +520,8 @@ impl Agent {
             let tool_results = self
                 .execute_tools_concurrent(&calls, &emit, &interactivity, session)
                 .await;
-            for (call_id, output, is_error) in tool_results {
+            for (call_id, raw_output, is_error) in tool_results {
+                let output = redact_secrets(&raw_output);
                 if let Some(task) = session.task.as_mut() {
                     if task.status == TaskStatus::Active {
                         if let Some((name, arguments)) = call_metadata.get(&call_id) {
@@ -1252,4 +1291,14 @@ fn record_code_change_evidence(
         _ => {}
     }
     task.complete();
+}
+
+fn is_gitlab_merge_request_request(text: &str) -> bool {
+    text.contains("/-/merge_requests/")
+}
+
+fn redact_secrets(text: &str) -> String {
+    let token = regex::Regex::new(r"(?:glpat-|ghp_|github_pat_)[A-Za-z0-9_\-]{8,}")
+        .expect("valid token regex");
+    token.replace_all(text, "[REDACTED_SECRET]").into_owned()
 }
