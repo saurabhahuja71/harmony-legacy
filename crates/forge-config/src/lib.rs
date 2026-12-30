@@ -254,7 +254,8 @@ fn default_system_prompt() -> String {
      Follow the latest user message as the current goal; do not keep repeating a prior conclusion after the user gives a new instruction. \
      If a tool cannot do what was asked, say why in one short sentence and immediately propose the next best action or use ask_options. \
      For GitLab CI: use gitlab_investigate_failed_jobs, credential_status, gitlab_retry_job, and gitlab_retry_pipeline (retry tools require confirmation). \
-     Prefer using the user's GitLab token from the environment or ~/.bashrc over telling them to click Retry in a browser; never say “click Retry” more than once."
+     Prefer using the user's GitLab token from the environment or ~/.bashrc over telling them to click Retry in a browser; never say “click Retry” more than once. \
+     When the user asks to work on / make tests pass / fix CI or an MR, treat it as an autonomous goal: investigate, find root cause, fix, verify — do not stop after a single status lookup."
         .into()
 }
 
