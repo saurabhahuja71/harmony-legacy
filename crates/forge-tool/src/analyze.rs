@@ -34,7 +34,21 @@ pub fn analyze_failure_text(text: &str, context_lines: usize) -> Value {
         .collect();
     let actionable = lines.iter().position(|line| {
         let lower = line.to_ascii_lowercase();
-        SIGNALS.iter().any(|signal| lower.contains(signal))
+        let explicit_failure = [
+            "error",
+            "failed",
+            "panic",
+            "assert",
+            "permission denied",
+            "connection refused",
+            "not found",
+            "cannot ",
+        ]
+        .iter()
+        .any(|signal| lower.contains(signal));
+        let configuration_assignment = line.contains('=') && !explicit_failure;
+        !configuration_assignment
+            && SIGNALS.iter().any(|signal| lower.contains(signal))
             && !GENERIC
                 .iter()
                 .any(|generic| lower == *generic || lower.ends_with(generic))
@@ -128,5 +142,13 @@ mod tests {
             analyze_failure_text("ERROR: Job failed: exit status 1", 2)["status"],
             "inconclusive"
         );
+    }
+    #[test]
+    fn ignores_timeout_configuration_before_real_failure() {
+        let out = analyze_failure_text("E2E_RESOURCE_TIMEOUT=600s\nssh: Permission denied (publickey).\nERROR: Job failed: exit status 1", 2);
+        assert!(out["first_meaningful_error"]
+            .as_str()
+            .unwrap()
+            .contains("Permission denied"));
     }
 }
