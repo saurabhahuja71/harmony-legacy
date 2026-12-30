@@ -4,3 +4,10 @@
 .DS_Store
 .forge/
 *.log
+CONTINUITY.md
+.continuity*
+.codex/
+.agents/
+.aider*
+.release/*
+!.release/RELEASE_CHECKLIST.md

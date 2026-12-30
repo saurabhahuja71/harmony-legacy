@@ -51,11 +51,7 @@ impl Tool for ShellTool {
         let executable_command = expand_ssh_alias(command);
         self.sandbox.validate_command(&executable_command)?;
 
-        let cwd = if let Some(dir) = arguments["working_dir"].as_str() {
-            self.sandbox.resolve_path(dir)?
-        } else {
-            self.sandbox.workspace().to_path_buf()
-        };
+        let (cwd, cwd_note) = resolve_shell_cwd(&self.sandbox, arguments["working_dir"].as_str())?;
 
         let output = tokio::time::timeout(
             self.timeout,
@@ -73,13 +69,16 @@ impl Tool for ShellTool {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let exit_code = output.status.code().unwrap_or(-1);
 
-        let result =
+        let mut result =
             format!("exit_code: {exit_code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+        if let Some(note) = cwd_note {
+            result = format!("{note}\n{result}");
+        }
 
         self.audit.log(
             "shell",
             "execute",
-            json!({ "command": command, "executed_command": executable_command, "exit_code": exit_code }),
+            json!({ "command": command, "executed_command": executable_command, "exit_code": exit_code, "cwd": cwd }),
             exit_code == 0,
         );
 
@@ -88,6 +87,59 @@ impl Tool for ShellTool {
             is_error: exit_code != 0,
         })
     }
+}
+
+/// Resolve shell working directory.
+/// Absolute paths outside the workspace, or paths that do not exist, fall back
+/// to the workspace so the agent recovers instead of failing with ENOENT.
+fn resolve_shell_cwd(
+    sandbox: &Sandbox,
+    working_dir: Option<&str>,
+) -> Result<(std::path::PathBuf, Option<String>), ToolError> {
+    let workspace = sandbox.workspace().to_path_buf();
+    let Some(dir) = working_dir.map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok((workspace, None));
+    };
+
+    let resolved = sandbox
+        .resolve_path(dir)
+        .map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+
+    if !resolved.exists() {
+        return Ok((
+            workspace,
+            Some(format!(
+                "note: working_dir '{dir}' does not exist; using workspace instead"
+            )),
+        ));
+    }
+    if !resolved.is_dir() {
+        return Ok((
+            workspace,
+            Some(format!(
+                "note: working_dir '{dir}' is not a directory; using workspace instead"
+            )),
+        ));
+    }
+    if sandbox.restrict_to_workspace() && !sandbox.is_within_workspace(&resolved) {
+        return Ok((
+            workspace,
+            Some(format!(
+                "note: working_dir '{dir}' is outside the workspace; using workspace instead"
+            )),
+        ));
+    }
+    // Even when unrestricted, prefer workspace over hallucinated absolute paths
+    // that escape the trusted project root (common model mistake).
+    if std::path::Path::new(dir).is_absolute() && !sandbox.is_within_workspace(&resolved) {
+        return Ok((
+            workspace,
+            Some(format!(
+                "note: absolute working_dir '{dir}' is outside the workspace; using workspace instead"
+            )),
+        ));
+    }
+    Ok((resolved, None))
 }
 
 /// Expand a command's first token when it is an SSH alias declared in the
