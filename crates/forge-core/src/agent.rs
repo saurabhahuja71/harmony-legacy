@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const MAX_RETRIES: u32 = 3;
+const MAX_RETRIES: u32 = 6;
 
 /// Transient provider failures worth retrying: network errors, 429 rate
 /// limits, 5xx server errors, and common "try again" messages.
@@ -34,14 +34,39 @@ fn is_retriable(err: &ProviderError) -> bool {
                 || lower.contains("temporarily")
                 || lower.contains("overloaded")
                 || lower.contains("too many requests")
+                || lower.contains("resource-exhausted")
+                || lower.contains("throttled")
+                || lower.contains("rate limit")
                 || lower.contains("unavailable")
         }
         _ => false,
     }
 }
 
-fn backoff(attempt: u32) -> Duration {
-    Duration::from_millis(500 * (1u64 << attempt.min(4)))
+fn is_rate_limited(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Api(msg) => {
+            let lower = msg.to_lowercase();
+            lower.contains("429")
+                || lower.contains("too many requests")
+                || lower.contains("resource-exhausted")
+                || lower.contains("throttled")
+                || lower.contains("rate limit")
+                || lower.contains("tokens per minute")
+        }
+        _ => false,
+    }
+}
+
+/// Backoff for transient failures. Rate limits use a longer floor so TPM
+/// windows can recover instead of burning the remaining retry budget.
+fn backoff(attempt: u32, rate_limited: bool) -> Duration {
+    if rate_limited {
+        let secs = 15u64.saturating_mul(1u64 << attempt.min(3)).min(120);
+        Duration::from_secs(secs)
+    } else {
+        Duration::from_millis(500 * (1u64 << attempt.min(4)))
+    }
 }
 
 /// Interactive checkpoint for approving destructive tool calls. When no
@@ -995,11 +1020,12 @@ impl Agent {
             match self.provider.chat(request.clone()).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) if is_retriable(&e) && attempt + 1 < MAX_RETRIES => {
+                    let rate_limited = is_rate_limited(&e);
                     emit(AgentEvent::Retrying {
                         attempt: attempt + 1,
                         error: e.to_string(),
                     });
-                    tokio::time::sleep(backoff(attempt)).await;
+                    tokio::time::sleep(backoff(attempt, rate_limited)).await;
                 }
                 Err(e) => return Err(anyhow::anyhow!(e)),
             }
@@ -1020,11 +1046,12 @@ impl Agent {
                     break;
                 }
                 Err(e) if is_retriable(&e) && attempt + 1 < MAX_RETRIES => {
+                    let rate_limited = is_rate_limited(&e);
                     emit(AgentEvent::Retrying {
                         attempt: attempt + 1,
                         error: e.to_string(),
                     });
-                    tokio::time::sleep(backoff(attempt)).await;
+                    tokio::time::sleep(backoff(attempt, rate_limited)).await;
                 }
                 Err(e) => return Err(anyhow::anyhow!(e)),
             }
@@ -1317,4 +1344,28 @@ fn sanitize_tool_history(messages: &mut Vec<Message>) {
         Message::Tool { tool_call_id, .. } => valid.contains(tool_call_id),
         _ => true,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_errors_are_retriable_with_long_backoff() {
+        let err = ProviderError::Api(
+            "429 Too Many Requests: resource-exhausted Tokens per Minute".into(),
+        );
+        assert!(is_retriable(&err));
+        assert!(is_rate_limited(&err));
+        assert!(backoff(0, true) >= Duration::from_secs(15));
+        assert!(backoff(1, true) >= Duration::from_secs(30));
+        assert!(backoff(0, false) < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn non_rate_api_errors_are_not_marked_rate_limited() {
+        let err = ProviderError::Api("500 internal server error".into());
+        assert!(is_retriable(&err));
+        assert!(!is_rate_limited(&err));
+    }
 }
