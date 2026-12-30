@@ -1,10 +1,171 @@
-use crate::{analyze::analyze_failure_text, Tool, ToolError, ToolResult};
+use crate::{
+    analyze::{analyze_failure_text, clean_ci_line},
+    Tool, ToolError, ToolResult,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{env, fs};
 
 // Keep enough complete trace to find the first actionable error, but never render it raw.
 const MAX_TRACE: usize = 1_048_576;
+
+#[derive(Debug, Clone)]
+struct CveFinding {
+    id: String,
+    package: String,
+    installed: String,
+    fixed: String,
+    severity: String,
+}
+
+fn extract_cve_findings(text: &str) -> Vec<CveFinding> {
+    let re = regex::Regex::new(
+        r"(?i)\b(CRITICAL|HIGH|MEDIUM|LOW)\s+(CVE-\d{4}-\d+)\s+package=(\S+)\s+installed=(\S+)\s+fixed=([^\n|]+)",
+    )
+    .expect("valid CVE regex");
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cleaned = clean_ci_line(line);
+        if let Some(caps) = re.captures(&cleaned) {
+            out.push(CveFinding {
+                severity: caps.get(1).map(|m| m.as_str().to_uppercase()).unwrap_or_default(),
+                id: caps.get(2).map(|m| m.as_str().to_string()).unwrap_or_default(),
+                package: caps.get(3).map(|m| m.as_str().to_string()).unwrap_or_default(),
+                installed: caps.get(4).map(|m| m.as_str().to_string()).unwrap_or_default(),
+                fixed: caps
+                    .get(5)
+                    .map(|m| m.as_str().trim().trim_end_matches('|').trim().to_string())
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    // De-dupe by CVE id while preserving order.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|f| seen.insert(f.id.clone()));
+    out
+}
+
+fn extract_total_fixable(text: &str) -> Option<String> {
+    let re = regex::Regex::new(r"(?i)Total fixable HIGH/CRITICAL findings:\s*(\d+)")
+        .expect("valid total regex");
+    for line in text.lines() {
+        let cleaned = clean_ci_line(line);
+        if let Some(caps) = re.captures(&cleaned) {
+            return caps.get(1).map(|m| m.as_str().to_string());
+        }
+    }
+    None
+}
+
+fn format_job_failure_report(
+    project: &str,
+    pipeline_id: i64,
+    pipeline_url: &str,
+    pipeline_status: &str,
+    job_id: i64,
+    job_name: &str,
+    analysis: &Value,
+    raw_trace: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("## Why this pipeline failed\n\n");
+    out.push_str(&format!("- **Project:** `{project}`\n"));
+    out.push_str(&format!(
+        "- **Pipeline:** `{pipeline_id}` ({pipeline_status})\n"
+    ));
+    out.push_str(&format!(
+        "- **Failed job:** `{job_name}` (id `{job_id}`)\n"
+    ));
+    if !pipeline_url.is_empty() {
+        // Keep URL bare (not in backticks) so the TUI can style it as a link.
+        out.push_str(&format!("- **Pipeline URL:**\n  {pipeline_url}\n"));
+    }
+    out.push('\n');
+
+    let root = analysis["first_meaningful_error"]
+        .as_str()
+        .map(clean_ci_line)
+        .filter(|s| !s.is_empty());
+    let cves = extract_cve_findings(raw_trace);
+    let total = extract_total_fixable(raw_trace);
+
+    if let Some(root) = root {
+        out.push_str("### Root cause\n\n");
+        out.push_str(&format!("{root}\n\n"));
+    } else {
+        out.push_str("### Root cause\n\n");
+        out.push_str("Inconclusive from the job trace alone. Inspect the full job log or artifacts.\n\n");
+    }
+
+    if !cves.is_empty() {
+        out.push_str("### Fixable vulnerabilities\n\n");
+        if let Some(total) = total {
+            out.push_str(&format!("Reported fixable HIGH/CRITICAL findings: **{total}**\n\n"));
+        }
+        out.push_str("| Severity | CVE | Package | Installed | Fixed in |\n");
+        out.push_str("|---|---|---|---|---|\n");
+        for cve in &cves {
+            out.push_str(&format!(
+                "| {} | `{}` | `{}` | `{}` | {} |\n",
+                cve.severity, cve.id, cve.package, cve.installed, cve.fixed
+            ));
+        }
+        out.push('\n');
+        out.push_str("### What to do next\n\n");
+        out.push_str(
+            "1. Upgrade the reported packages (often Go `stdlib` via a newer Go toolchain).\n",
+        );
+        out.push_str("2. Rebuild the scanned image/binary.\n");
+        out.push_str("3. Re-run the pipeline and confirm `trivy-policy-gate` (or equivalent) is green.\n");
+    } else if let Some(ctx) = analysis["context"].as_array() {
+        let bullets: Vec<String> = ctx
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(clean_ci_line)
+            .filter(|s| !s.is_empty() && !is_generic_wrapper(s))
+            .take(8)
+            .map(|s| format!("- {s}"))
+            .collect();
+        if !bullets.is_empty() {
+            out.push_str("### Nearby log evidence\n\n");
+            out.push_str(&bullets.join("\n"));
+            out.push_str("\n\n");
+        }
+    }
+
+    out
+}
+
+fn is_generic_wrapper(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("job failed: exit status")
+        || lower.contains("section_end:")
+        || lower.contains("section_start:")
+        || lower.contains("cleaning up project directory")
+}
+
+/// Public helper for unit tests / formatting without live GitLab calls.
+pub fn format_trace_analysis_for_display(
+    project: &str,
+    pipeline_id: i64,
+    pipeline_url: &str,
+    pipeline_status: &str,
+    job_id: i64,
+    job_name: &str,
+    raw_trace: &str,
+) -> String {
+    let analysis = analyze_failure_text(raw_trace, 6);
+    format_job_failure_report(
+        project,
+        pipeline_id,
+        pipeline_url,
+        pipeline_status,
+        job_id,
+        job_name,
+        &analysis,
+        raw_trace,
+    )
+}
 
 fn tokens_from_bashrc(names: &[String]) -> Vec<String> {
     let Some(home) = env::var_os("HOME") else {
@@ -161,24 +322,26 @@ impl Tool for GitlabInvestigateTool {
             serde_json::from_value(payload)
                 .map_err(|e| ToolError::Execution(format!("invalid GitLab pipeline list: {e}")))?
         };
-        let mut lines = vec![format!("project: {project}")];
-        if let Some(id) = requested_pipeline {
-            let status = pipelines
-                .first()
-                .and_then(|pipeline| pipeline["status"].as_str())
-                .unwrap_or("unknown");
-            lines.push(format!("requested_pipeline: {id} status: {status}"));
-            if status != "failed" {
-                lines.push("result: requested pipeline is not failed".into());
-            }
-        } else {
-            lines.push(format!("failed_scheduled_pipelines: {}", pipelines.len()));
+        let mut sections = Vec::new();
+        if requested_pipeline.is_none() {
+            sections.push(format!(
+                "## Failed scheduled pipelines\n\nFound **{}** recent failed scheduled pipeline(s) for `{project}`.\n",
+                pipelines.len()
+            ));
         }
         for pipeline in pipelines.into_iter().take(5) {
             let id = pipeline["id"].as_i64().unwrap_or_default();
             let web = pipeline["web_url"].as_str().unwrap_or("");
-            lines.push(format!("pipeline: {id} {web}"));
-            let jobs_url=format!("https://{host}/api/v4/projects/{encoded}/pipelines/{id}/jobs?scope[]=failed&per_page=20");
+            let status = pipeline["status"].as_str().unwrap_or("unknown");
+            if status != "failed" && requested_pipeline.is_some() {
+                sections.push(format!(
+                    "## Pipeline status\n\nPipeline `{id}` is **{status}**, not failed.\n\nURL: {web}\n"
+                ));
+                continue;
+            }
+            let jobs_url = format!(
+                "https://{host}/api/v4/projects/{encoded}/pipelines/{id}/jobs?scope[]=failed&per_page=20"
+            );
             let jobs_resp = client
                 .get(jobs_url)
                 .header("PRIVATE-TOKEN", token.clone())
@@ -186,17 +349,25 @@ impl Tool for GitlabInvestigateTool {
                 .await
                 .map_err(|e| ToolError::Execution(format!("GitLab jobs request failed: {e}")))?;
             if !jobs_resp.status().is_success() {
-                lines.push(format!("jobs_blocked: {}", jobs_resp.status()));
+                sections.push(format!(
+                    "## Pipeline `{id}`\n\nCould not list failed jobs (API {}).\n",
+                    jobs_resp.status()
+                ));
                 continue;
             }
             let jobs: Vec<Value> = jobs_resp
                 .json()
                 .await
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
+            if jobs.is_empty() {
+                sections.push(format!(
+                    "## Pipeline `{id}`\n\nStatus: **{status}**\nURL: {web}\n\nNo failed jobs were returned by the API.\n"
+                ));
+                continue;
+            }
             for job in jobs.into_iter().take(10) {
                 let jid = job["id"].as_i64().unwrap_or_default();
                 let name = job["name"].as_str().unwrap_or("unknown");
-                lines.push(format!("failed_job: {jid} {name}"));
                 let trace_url =
                     format!("https://{host}/api/v4/projects/{encoded}/jobs/{jid}/trace");
                 let trace = client
@@ -210,42 +381,60 @@ impl Tool for GitlabInvestigateTool {
                         if body.len() > MAX_TRACE {
                             body = body[body.len() - MAX_TRACE..].to_string()
                         }
-                        let analysis = analyze_failure_text(&body, 5);
-                        match analysis["status"].as_str().unwrap_or("inconclusive") {
-                            "root_cause_candidate" => {
-                                let root = analysis["first_meaningful_error"]
-                                    .as_str()
-                                    .unwrap_or("unknown");
-                                let context = analysis["context"]
-                                    .as_array()
-                                    .map(|items| {
-                                        items
-                                            .iter()
-                                            .filter_map(|item| item.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(" | ")
-                                    })
-                                    .unwrap_or_default();
-                                lines.push(format!("root_cause {jid}: {root}"));
-                                lines.push(format!("root_cause_context {jid}: {context}"));
-                            }
-                            _ => lines.push(format!(
-                                "root_cause {jid}: inconclusive; {}",
-                                analysis["missing_evidence"]
-                                    .as_str()
-                                    .unwrap_or("inspect the complete job trace or artifacts")
-                            )),
-                        }
+                        let analysis = analyze_failure_text(&body, 6);
+                        sections.push(format_job_failure_report(
+                            &project, id, web, status, jid, name, &analysis, &body,
+                        ));
                     }
-                    Ok(r) => lines.push(format!("trace_blocked {jid}: {}", r.status())),
-                    Err(_) => lines.push(format!("trace_blocked {jid}: request failed")),
+                    Ok(r) => sections.push(format!(
+                        "## Why this pipeline failed\n\n- **Failed job:** `{name}` (`{jid}`)\n- **Trace unavailable:** API {}\n",
+                        r.status()
+                    )),
+                    Err(_) => sections.push(format!(
+                        "## Why this pipeline failed\n\n- **Failed job:** `{name}` (`{jid}`)\n- **Trace unavailable:** request failed\n"
+                    )),
                 }
             }
         }
         Ok(ToolResult {
-            output: lines.join("\n"),
+            output: sections.join("\n"),
             is_error: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_trivy_failure_readably() {
+        let trace = r#"
+2026-12-27T05:18:17.062044Z 01O HIGH CVE-2026-97048 package=stdlib installed=v1.27.4 fixed=1.26.12, 1.27.5
+2026-12-27T05:18:17.062045Z 01O HIGH CVE-2026-97049 package=stdlib installed=v1.27.4 fixed=1.26.12, 1.27.5
+2026-12-27T05:18:17.062046Z 01O HIGH CVE-2026-97050 package=stdlib installed=v1.27.4 fixed=1.27.5
+2026-12-27T05:18:17.087275Z 01O Total fixable HIGH/CRITICAL findings: 12
+2026-12-27T05:18:17.087348Z 01E Trivy policy gate failed: remediate the reported fixable vulnerabilities.
+2026-12-27T05:18:17.551526Z 00O ERROR: Job failed: exit status 1
+"#;
+        let report = format_trace_analysis_for_display(
+            "rac-docker-dev/oracle-database-operator",
+            19467566,
+            "https://orahub.oci.oraclecorp.com/rac-docker-dev/oracle-database-operator/-/pipelines/19467566",
+            "failed",
+            65622593,
+            "trivy-policy-gate",
+            trace,
+        );
+        assert!(report.contains("## Why this pipeline failed"));
+        assert!(report.contains("trivy-policy-gate"));
+        assert!(report.contains("Trivy policy gate failed"));
+        assert!(report.contains("| Severity | CVE |"));
+        assert!(report.contains("CVE-2026-97048"));
+        assert!(report.contains("Total fixable HIGH/CRITICAL findings: **12**") || report.contains("**12**"));
+        assert!(!report.contains("01E"));
+        assert!(!report.contains("root_cause_context"));
+        assert!(!report.contains(" | 2026-12-27"));
     }
 }
 

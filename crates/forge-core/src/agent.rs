@@ -443,12 +443,10 @@ impl Agent {
                 }
             }
             let report = if is_error || output.starts_with("blocked:") {
-                format!("GitLab investigation blocked. {output}")
+                format!("GitLab investigation blocked.\n\n{output}")
             } else {
-                format!(
-                    "GitLab investigation evidence:
-{output}"
-                )
+                // Tool output is already a human-readable markdown report.
+                output.clone()
             };
             // This deterministic workflow did not originate from an LLM tool call.
             // Persist only the synthesized assistant report; an orphan Tool message would
