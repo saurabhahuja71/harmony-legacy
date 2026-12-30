@@ -873,7 +873,8 @@ impl TuiApp {
             streaming: false,
             pending_options: None,
             todos: session.todos.clone(),
-            show_todo_panel: true,
+            // Hidden by default; open with Ctrl+T or `/todo`.
+            show_todo_panel: false,
             todo_panel_pct: 30,
             todo_focus: false,
             todo_selected: 0,
