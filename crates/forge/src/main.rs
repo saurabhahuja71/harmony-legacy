@@ -10,12 +10,17 @@ use forge_safety::{AuditLogger, Sandbox, WorkspaceTrust};
 use forge_ssh::{register_ssh_tools, SshManager};
 use forge_tool::{SkillLoader, ToolRegistry};
 use forge_tui::run_tui;
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::{fmt, EnvFilter};
 
 #[derive(Parser)]
-#[command(name = "forge", about = "Local-first terminal coding agent", version)]
+#[command(
+    name = "harmony",
+    about = "Correctness-first terminal coding agent",
+    version
+)]
 struct Cli {
     /// Path to config file
     #[arg(short, long)]
@@ -75,6 +80,8 @@ enum Commands {
     },
     /// Initialize default config
     Init,
+    /// Download and install the latest GitHub release over this executable
+    Upgrade,
     /// Debug a program
     Debug {
         #[command(subcommand)]
@@ -116,6 +123,10 @@ async fn main() -> Result<()> {
     // (ghost text like "INFO forge::..." stuck in the input area).
     let cli = Cli::parse();
     init_tracing(uses_tui(&cli))?;
+
+    if let Some(Commands::Upgrade) = &cli.command {
+        return upgrade().await;
+    }
 
     let config = ForgeConfig::load_or_default(cli.config.as_deref())?;
 
@@ -361,7 +372,7 @@ async fn main() -> Result<()> {
                 debug::start_debugger(&debugger, &program, &args).await?;
             }
         },
-        Some(Commands::Init) => unreachable!(),
+        Some(Commands::Init) | Some(Commands::Upgrade) => unreachable!(),
     }
 
     Ok(())
@@ -426,4 +437,92 @@ fn format_status(status: &forge_parallel::TaskStatus) -> &'static str {
         TaskStatus::Completed => "completed",
         TaskStatus::Failed => "failed",
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+#[derive(serde::Deserialize)]
+struct Release {
+    tag_name: String,
+    assets: Vec<ReleaseAsset>,
+}
+
+async fn upgrade() -> Result<()> {
+    const API: &str = "https://api.github.com/repos/saurabhahuja71/harmony/releases/latest";
+    let client = reqwest::Client::builder()
+        .user_agent("harmony-updater")
+        .build()?;
+    let release: Release = client
+        .get(API)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let binary_name = if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
+        "harmony"
+    } else {
+        anyhow::bail!("no release binary is available for this platform")
+    };
+    let binary = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == binary_name)
+        .ok_or_else(|| {
+            anyhow::anyhow!("release {} has no {} asset", release.tag_name, binary_name)
+        })?;
+    let checksums = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == "SHA256SUMS")
+        .ok_or_else(|| anyhow::anyhow!("release {} has no SHA256SUMS asset", release.tag_name))?;
+    let expected = client
+        .get(&checksums.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?
+        .lines()
+        .find_map(|line| {
+            line.split_whitespace()
+                .collect::<Vec<_>>()
+                .get(..2)
+                .filter(|parts| parts[1] == binary_name)
+                .map(|parts| parts[0].to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("SHA256SUMS has no {} entry", binary_name))?;
+    let bytes = client
+        .get(&binary.browser_download_url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if actual != expected {
+        anyhow::bail!("release checksum verification failed")
+    }
+    let current = std::env::current_exe().context("locating the installed Harmony executable")?;
+    let parent = current
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("installed executable has no parent directory"))?;
+    let temporary = parent.join(format!(".{}.upgrade", binary_name));
+    std::fs::write(&temporary, &bytes)
+        .with_context(|| format!("writing {}", temporary.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&temporary, &current)
+        .with_context(|| format!("replacing {}", current.display()))?;
+    println!(
+        "Harmony upgraded to {}. Restart Harmony to use the new version.",
+        release.tag_name
+    );
+    Ok(())
 }
