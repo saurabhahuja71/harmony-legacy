@@ -86,14 +86,14 @@ fn format_job_failure_report(
         .as_str()
         .map(clean_ci_line)
         .filter(|s| !s.is_empty());
+    let root_text = root.clone().unwrap_or_default();
     let cves = extract_cve_findings(raw_trace);
     let total = extract_total_fixable(raw_trace);
 
-    if let Some(root) = root {
-        out.push_str("### Root cause\n\n");
+    out.push_str("### Root cause\n\n");
+    if let Some(root) = &root {
         out.push_str(&format!("{root}\n\n"));
     } else {
-        out.push_str("### Root cause\n\n");
         out.push_str("Inconclusive from the job trace alone. Inspect the full job log or artifacts.\n\n");
     }
 
@@ -123,17 +123,52 @@ fn format_job_failure_report(
             .filter_map(|v| v.as_str())
             .map(clean_ci_line)
             .filter(|s| !s.is_empty() && !is_generic_wrapper(s))
+            // Keep the failing command / nearby lines; drop soft lint inventory noise.
+            .filter(|s| !is_soft_lint_noise(s) || s.as_str() == root_text)
             .take(8)
-            .map(|s| format!("- {s}"))
+            .map(|s| format!("- `{s}`"))
             .collect();
         if !bullets.is_empty() {
             out.push_str("### Nearby log evidence\n\n");
             out.push_str(&bullets.join("\n"));
             out.push_str("\n\n");
         }
+        out.push_str("### What to do next\n\n");
+        let root_lower = root_text.to_ascii_lowercase();
+        if root_lower.contains("unexpected focused") || root_lower.contains("watch scope") {
+            out.push_str(
+                "1. Open the focused E2E scope helper that printed this message (often `hack/test-e2e-focused-snapshot-scope.sh`).\n",
+            );
+            out.push_str(
+                "2. Align the operator watch namespaces with the namespaces the focused snapshot test expects.\n",
+            );
+            out.push_str("3. Re-run the failed job and confirm the focused scope check is green.\n");
+        } else {
+            out.push_str("1. Inspect the root-cause line and the nearby command that produced it.\n");
+            out.push_str("2. Fix that failure, then re-run the failed job.\n");
+            if analysis["lint_warning_only"].as_bool() == Some(true) {
+                out.push_str(
+                    "3. Early golangci-lint/errcheck findings were warning-only (`GO_LINT_ENFORCE=false`) and did not fail this job.\n",
+                );
+            }
+        }
     }
 
     out
+}
+
+fn is_soft_lint_noise(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("(errcheck)")
+        || lower.contains("(staticcheck)")
+        || lower.contains("golangci-lint")
+        || lower.contains("go_lint_enforce=false")
+        || lower.contains("warning-only")
+        || lower.contains("error return value of")
+        || lower.contains("is not checked")
+        || lower.contains("is deprecated:")
+        || lower.contains("sa1019:")
+        || lower.contains("qf1008:")
 }
 
 fn is_generic_wrapper(line: &str) -> bool {
@@ -435,6 +470,34 @@ mod tests {
         assert!(!report.contains("01E"));
         assert!(!report.contains("root_cause_context"));
         assert!(!report.contains(" | 2026-12-27"));
+    }
+
+    #[test]
+    fn formats_focused_watch_scope_failure_not_errcheck() {
+        let trace = r#"
+2026-12-27T01:42:23.003132Z 01O scripts/fortify_go_shadow_translate.go:105:21: Error return value of `mapFile.Close` is not checked (errcheck)
+2026-12-27T01:42:23.019407Z 01O WARNING: golangci-lint reported issues, but this diagnostic run is warning-only because GO_LINT_ENFORCE=false.
+2026-12-27T01:42:56.540253Z 01O $ bash hack/test-e2e-focused-snapshot-scope.sh
+2026-12-27T01:42:56.615270Z 01E unexpected focused operator watch scope: cman-ns,oracle-database-operator-system,orestart-e2e
+2026-12-27T01:42:57.320117Z 00O ERROR: Job failed: exit status 1
+"#;
+        let report = format_trace_analysis_for_display(
+            "rac-docker-dev/oracle-database-operator",
+            19467132,
+            "https://orahub.oci.oraclecorp.com/rac-docker-dev/oracle-database-operator/-/pipelines/19467132",
+            "failed",
+            65615326,
+            "build-operator",
+            trace,
+        );
+        assert!(report.contains("## Why this pipeline failed"));
+        assert!(report.contains("build-operator"));
+        assert!(report.contains("unexpected focused operator watch scope"));
+        assert!(report.contains("test-e2e-focused-snapshot-scope.sh"));
+        assert!(report.contains("### Nearby log evidence"));
+        assert!(report.contains("### What to do next"));
+        assert!(!report.to_ascii_lowercase().contains("errcheck"));
+        assert!(!report.contains("01E"));
     }
 }
 
