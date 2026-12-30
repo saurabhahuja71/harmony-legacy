@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const MAX_RETRIES: u32 = 3;
+const MAX_RETRIES: u32 = 6;
 
 /// Transient provider failures worth retrying: network errors, 429 rate
 /// limits, 5xx server errors, and common "try again" messages.
@@ -34,14 +34,39 @@ fn is_retriable(err: &ProviderError) -> bool {
                 || lower.contains("temporarily")
                 || lower.contains("overloaded")
                 || lower.contains("too many requests")
+                || lower.contains("resource-exhausted")
+                || lower.contains("throttled")
+                || lower.contains("rate limit")
                 || lower.contains("unavailable")
         }
         _ => false,
     }
 }
 
-fn backoff(attempt: u32) -> Duration {
-    Duration::from_millis(500 * (1u64 << attempt.min(4)))
+fn is_rate_limited(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Api(msg) => {
+            let lower = msg.to_lowercase();
+            lower.contains("429")
+                || lower.contains("too many requests")
+                || lower.contains("resource-exhausted")
+                || lower.contains("throttled")
+                || lower.contains("rate limit")
+                || lower.contains("tokens per minute")
+        }
+        _ => false,
+    }
+}
+
+/// Backoff for transient failures. Rate limits use a longer floor so TPM
+/// windows can recover instead of burning the remaining retry budget.
+fn backoff(attempt: u32, rate_limited: bool) -> Duration {
+    if rate_limited {
+        let secs = 15u64.saturating_mul(1u64 << attempt.min(3)).min(120);
+        Duration::from_secs(secs)
+    } else {
+        Duration::from_millis(500 * (1u64 << attempt.min(4)))
+    }
 }
 
 /// Interactive checkpoint for approving destructive tool calls. When no
@@ -308,6 +333,22 @@ impl Agent {
             content: user_message.clone(),
         });
         session.set_title_from_message(&user_message);
+
+        // Ambiguous bug reports: ask for evidence instead of inventing a fix.
+        if is_vague_bug_request(&user_message) {
+            let output = "I need a clarifying detail before changing code. Which bug should I fix — please share a failing test, compiler/clippy error, panic/stack trace, or the expected versus actual behavior?".to_string();
+            session.messages.push(Message::Assistant {
+                content: Some(output.clone()),
+                tool_calls: None,
+            });
+            session.touch();
+            emit(AgentEvent::ContentDelta {
+                text: output.clone(),
+            });
+            emit(AgentEvent::Done);
+            return Ok(());
+        }
+
         if is_gitlab_merge_request_request(&user_message) {
             let url = extract_gitlab_url(&user_message)
                 .unwrap_or_default()
@@ -761,10 +802,16 @@ impl Agent {
                 continue;
             }
 
-            if matches!(
-                session.task.as_ref().map(|task| &task.status),
-                Some(TaskStatus::Active)
-            ) && name != "gitlab_investigate_failed_jobs"
+            // Only GitLab investigation tasks lock tools to the dedicated
+            // investigation tool. Code-change tasks must keep normal tools.
+            if session
+                .task
+                .as_ref()
+                .map(|task| {
+                    task.status == TaskStatus::Active && task.is_gitlab_investigation()
+                })
+                .unwrap_or(false)
+                && name != "gitlab_investigate_failed_jobs"
             {
                 let output = "[task contract] GitLab investigations must use gitlab_investigate_failed_jobs; raw shell, grep, and HTTP calls are blocked to prevent credential exposure and incomplete evidence.".to_string();
                 emit(AgentEvent::ToolCallEnd {
@@ -995,11 +1042,12 @@ impl Agent {
             match self.provider.chat(request.clone()).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) if is_retriable(&e) && attempt + 1 < MAX_RETRIES => {
+                    let rate_limited = is_rate_limited(&e);
                     emit(AgentEvent::Retrying {
                         attempt: attempt + 1,
                         error: e.to_string(),
                     });
-                    tokio::time::sleep(backoff(attempt)).await;
+                    tokio::time::sleep(backoff(attempt, rate_limited)).await;
                 }
                 Err(e) => return Err(anyhow::anyhow!(e)),
             }
@@ -1020,11 +1068,12 @@ impl Agent {
                     break;
                 }
                 Err(e) if is_retriable(&e) && attempt + 1 < MAX_RETRIES => {
+                    let rate_limited = is_rate_limited(&e);
                     emit(AgentEvent::Retrying {
                         attempt: attempt + 1,
                         error: e.to_string(),
                     });
-                    tokio::time::sleep(backoff(attempt)).await;
+                    tokio::time::sleep(backoff(attempt, rate_limited)).await;
                 }
                 Err(e) => return Err(anyhow::anyhow!(e)),
             }
@@ -1222,8 +1271,32 @@ fn extract_gitlab_url(text: &str) -> Option<&str> {
         .map(|word| word.trim_matches(|c: char| ",.;)".contains(c)))
 }
 
+fn is_vague_bug_request(text: &str) -> bool {
+    let trimmed = text
+        .to_lowercase()
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_string();
+    matches!(
+        trimmed.as_str(),
+        "fix the bug"
+            | "fix the bug in this project"
+            | "fix it"
+            | "fix this"
+            | "fix a bug"
+            | "there is a bug"
+            | "fix"
+            | "fix bugs"
+            | "please fix the bug"
+    )
+}
+
 fn is_code_change_request(text: &str) -> bool {
     let lower = text.to_lowercase();
+    // Bare ambiguous asks should clarify first, not enter a forced edit contract.
+    if is_vague_bug_request(&lower) {
+        return false;
+    }
     [
         "fix ",
         "implement",
@@ -1261,6 +1334,11 @@ fn record_code_change_evidence(
         }
         "write_file" | "edit_file" => task.satisfy("edit", name, summary),
         "git_diff" => task.satisfy("diff", name, summary),
+        "run_tests" => {
+            if verification_output_succeeded(output) {
+                task.satisfy("verify", name, summary);
+            }
+        }
         "shell" => {
             let command = serde_json::from_str::<serde_json::Value>(arguments)
                 .ok()
@@ -1276,14 +1354,14 @@ fn record_code_change_evidence(
                 "test",
                 "cargo check",
                 "cargo build",
+                "cargo clippy",
                 "go build",
                 "pytest",
                 "npm run",
             ]
             .iter()
             .any(|needle| command.contains(needle))
-                && !output.to_lowercase().contains("error")
-                && !output.to_lowercase().contains("fail")
+                && verification_output_succeeded(output)
             {
                 task.satisfy("verify", name, summary);
             }
@@ -1291,6 +1369,29 @@ fn record_code_change_evidence(
         _ => {}
     }
     task.complete();
+}
+
+/// Accept successful verification output. Avoid false negatives from phrases
+/// like "0 failed" that contain the substring "fail".
+fn verification_output_succeeded(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    if lower.contains("exit_code: 0") || lower.contains("\"exit_code\":0") {
+        return true;
+    }
+    if lower.contains("test result: ok") || lower.contains("finished `test`") {
+        return true;
+    }
+    if lower.contains("finished `dev`") || lower.contains("finished release") {
+        return true;
+    }
+    let failed_tests = lower.contains("failed;")
+        && !lower.contains("0 failed")
+        && !lower.contains("0 failed;");
+    let errorish = lower.contains("error[")
+        || lower.contains("error:")
+        || lower.contains("panicked")
+        || failed_tests;
+    !errorish
 }
 
 fn is_gitlab_merge_request_request(text: &str) -> bool {
@@ -1317,4 +1418,48 @@ fn sanitize_tool_history(messages: &mut Vec<Message>) {
         Message::Tool { tool_call_id, .. } => valid.contains(tool_call_id),
         _ => true,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_errors_are_retriable_with_long_backoff() {
+        let err = ProviderError::Api(
+            "429 Too Many Requests: resource-exhausted Tokens per Minute".into(),
+        );
+        assert!(is_retriable(&err));
+        assert!(is_rate_limited(&err));
+        assert!(backoff(0, true) >= Duration::from_secs(15));
+        assert!(backoff(1, true) >= Duration::from_secs(30));
+        assert!(backoff(0, false) < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn non_rate_api_errors_are_not_marked_rate_limited() {
+        let err = ProviderError::Api("500 internal server error".into());
+        assert!(is_retriable(&err));
+        assert!(!is_rate_limited(&err));
+    }
+
+    #[test]
+    fn vague_fix_the_bug_is_not_auto_contracted() {
+        assert!(is_vague_bug_request("Fix the bug in this project."));
+        assert!(!is_code_change_request("Fix the bug in this project."));
+        assert!(!is_code_change_request("fix the bug"));
+        assert!(is_code_change_request(
+            "Fix the compile error in src/lib.rs namee typo"
+        ));
+    }
+
+    #[test]
+    fn verification_accepts_zero_failed_phrasing() {
+        assert!(verification_output_succeeded(
+            "test result: ok. 2 passed; 0 failed; 0 ignored"
+        ));
+        assert!(!verification_output_succeeded(
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored"
+        ));
+    }
 }
