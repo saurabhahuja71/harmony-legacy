@@ -69,6 +69,54 @@ fn backoff(attempt: u32, rate_limited: bool) -> Duration {
     }
 }
 
+fn retry_after_hint(err: &ProviderError) -> Option<u64> {
+    let msg = match err {
+        ProviderError::Api(msg) | ProviderError::Http(msg) => msg.as_str(),
+        _ => return None,
+    };
+    // Prefer an explicit hint embedded by the provider layer.
+    for part in msg.split(|c: char| c.is_whitespace() || c == ';' || c == ',') {
+        if let Some(v) = part
+            .strip_prefix("retry_after=")
+            .or_else(|| part.strip_prefix("retry-after="))
+        {
+            if let Ok(secs) = v.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u64>() {
+                return Some(secs.min(300));
+            }
+        }
+    }
+    None
+}
+
+fn humanize_provider_failure(err: &ProviderError, rate_limited: bool, attempts: u32) -> String {
+    if rate_limited {
+        format!(
+            "Rate limited after {attempts} attempts. Wait a minute for TPM to recover, raise the provider limit, or switch providers (for example `oh-sol` / OCI Sol)."
+        )
+    } else {
+        let brief_owned = match err {
+            ProviderError::Api(msg) | ProviderError::Http(msg) => {
+                msg.lines().next().unwrap_or(msg).trim().to_string()
+            }
+            other => other.to_string(),
+        };
+        let brief = if brief_owned.len() > 160 {
+            format!("{}…", &brief_owned[..160])
+        } else {
+            brief_owned
+        };
+        format!("Provider error after {attempts} attempts: {brief}")
+    }
+}
+
+fn is_sandbox_block_message(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("path escapes workspace")
+        || lower.contains("command not allowed")
+        || lower.contains("blocked: path escapes")
+        || lower.contains("blocked: command not allowed")
+}
+
 /// Interactive checkpoint for approving destructive tool calls. When no
 /// receiver is wired up (headless mode), every request is allowed through;
 /// the sandbox allow-list and destructive-command checks still apply.
@@ -764,6 +812,7 @@ impl Agent {
     ) -> Vec<(String, String, bool)> {
         let mut handles = Vec::with_capacity(calls.len());
         let mut results = Vec::with_capacity(calls.len());
+        let mut last_sandbox_block: Option<String> = None;
 
         for call in calls {
             let name = call.function.name.clone();
@@ -879,7 +928,17 @@ impl Agent {
 
         for handle in handles {
             match handle.await {
-                Ok((call_id, name, output, is_error)) => {
+                Ok((call_id, name, mut output, is_error)) => {
+                    if is_error && is_sandbox_block_message(&output) {
+                        let key = output.lines().next().unwrap_or(output.as_str()).to_string();
+                        if last_sandbox_block.as_ref() == Some(&key) {
+                            output =
+                                "(repeated) same sandbox block — try a workspace-relative path or an allow-listed tool"
+                                    .into();
+                        } else {
+                            last_sandbox_block = Some(key);
+                        }
+                    }
                     emit(AgentEvent::ToolCallEnd {
                         name,
                         output: output.clone(),
@@ -1036,21 +1095,41 @@ impl Agent {
         request: &ChatRequest,
         emit: &impl Fn(AgentEvent),
     ) -> Result<forge_provider::ChatResponse> {
+        let mut last_err: Option<ProviderError> = None;
         for attempt in 0..MAX_RETRIES {
             match self.provider.chat(request.clone()).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) if is_retriable(&e) && attempt + 1 < MAX_RETRIES => {
                     let rate_limited = is_rate_limited(&e);
+                    let delay = retry_after_hint(&e)
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| backoff(attempt, rate_limited));
                     emit(AgentEvent::Retrying {
                         attempt: attempt + 1,
+                        max_attempts: MAX_RETRIES,
+                        retry_in_secs: delay.as_secs().max(1),
+                        rate_limited,
                         error: e.to_string(),
                     });
-                    tokio::time::sleep(backoff(attempt, rate_limited)).await;
+                    last_err = Some(e);
+                    tokio::time::sleep(delay).await;
                 }
-                Err(e) => return Err(anyhow::anyhow!(e)),
+                Err(e) => {
+                    let rate_limited = is_rate_limited(&e);
+                    return Err(anyhow::anyhow!(humanize_provider_failure(
+                        &e,
+                        rate_limited,
+                        attempt + 1
+                    )));
+                }
             }
         }
-        Err(anyhow::anyhow!("provider call failed after retries"))
+        let err = last_err.unwrap_or_else(|| ProviderError::Api("unknown".into()));
+        Err(anyhow::anyhow!(humanize_provider_failure(
+            &err,
+            is_rate_limited(&err),
+            MAX_RETRIES
+        )))
     }
 
     async fn run_streaming(
@@ -1059,6 +1138,7 @@ impl Agent {
         emit: &impl Fn(AgentEvent),
     ) -> Result<forge_provider::ChatResponse> {
         let mut stream = None;
+        let mut last_err: Option<ProviderError> = None;
         for attempt in 0..MAX_RETRIES {
             match self.provider.chat_stream(request.clone()).await {
                 Ok(s) => {
@@ -1067,16 +1147,40 @@ impl Agent {
                 }
                 Err(e) if is_retriable(&e) && attempt + 1 < MAX_RETRIES => {
                     let rate_limited = is_rate_limited(&e);
+                    let delay = retry_after_hint(&e)
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| backoff(attempt, rate_limited));
                     emit(AgentEvent::Retrying {
                         attempt: attempt + 1,
+                        max_attempts: MAX_RETRIES,
+                        retry_in_secs: delay.as_secs().max(1),
+                        rate_limited,
                         error: e.to_string(),
                     });
-                    tokio::time::sleep(backoff(attempt, rate_limited)).await;
+                    last_err = Some(e);
+                    tokio::time::sleep(delay).await;
                 }
-                Err(e) => return Err(anyhow::anyhow!(e)),
+                Err(e) => {
+                    let rate_limited = is_rate_limited(&e);
+                    return Err(anyhow::anyhow!(humanize_provider_failure(
+                        &e,
+                        rate_limited,
+                        attempt + 1
+                    )));
+                }
             }
         }
-        let mut stream = stream.ok_or_else(|| anyhow::anyhow!("provider stream unavailable"))?;
+        let mut stream = match stream {
+            Some(s) => s,
+            None => {
+                let err = last_err.unwrap_or_else(|| ProviderError::Api("stream unavailable".into()));
+                return Err(anyhow::anyhow!(humanize_provider_failure(
+                    &err,
+                    is_rate_limited(&err),
+                    MAX_RETRIES
+                )));
+            }
+        };
 
         let mut content = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -1439,6 +1543,24 @@ mod tests {
         let err = ProviderError::Api("500 internal server error".into());
         assert!(is_retriable(&err));
         assert!(!is_rate_limited(&err));
+    }
+
+    #[test]
+    fn retry_after_hint_is_parsed_from_api_error() {
+        let err = ProviderError::Api("429: Too many tokens retry_after=42".into());
+        assert_eq!(retry_after_hint(&err), Some(42));
+        assert!(humanize_provider_failure(&err, true, 6).contains("Rate limited"));
+    }
+
+    #[test]
+    fn sandbox_block_detector_matches_new_messages() {
+        assert!(is_sandbox_block_message(
+            "blocked: path escapes workspace (/tmp/x). Use a path under the current workspace."
+        ));
+        assert!(is_sandbox_block_message(
+            "blocked: command not allowed (rm). Prefer read_file/search/git tools, or ask for approval."
+        ));
+        assert!(!is_sandbox_block_message("exit_code: 1\n--- stdout ---\n"));
     }
 
     #[test]

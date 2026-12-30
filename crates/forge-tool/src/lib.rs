@@ -11,7 +11,7 @@ pub enum ToolError {
     InvalidArgs(String),
     #[error("execution failed: {0}")]
     Execution(String),
-    #[error("safety: {0}")]
+    #[error("{0}")]
     Safety(#[from] forge_safety::SafetyError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
