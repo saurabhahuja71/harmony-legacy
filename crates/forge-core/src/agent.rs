@@ -430,14 +430,31 @@ impl Agent {
                 tool_calls: None,
             });
             session.touch();
-            emit(AgentEvent::ContentDelta { text: output });
-            emit(AgentEvent::Done);
-            return Ok(());
+            emit(AgentEvent::ContentDelta {
+                text: output.clone(),
+            });
+
+            // Status-only questions stop here. Goal language ("work on", "make
+            // tests pass", …) continues into the normal tool loop.
+            if !is_goal_oriented_request(&user_message) {
+                emit(AgentEvent::Done);
+                return Ok(());
+            }
+
+            session.task = Some(TaskRunState::code_change(user_message.clone()));
+            session.messages.push(Message::System {
+                content: goal_continuation_contract(&user_message),
+            });
+            // Fall through to the LLM loop with status as seeded evidence.
         }
+
+        // Skip these short-circuits when an MR goal seed already started the turn.
+        let mr_goal_seeded = is_gitlab_merge_request_request(&user_message)
+            && is_goal_oriented_request(&user_message);
 
         // Follow-ups like "use the token from bashrc and retry" must not re-enter
         // the investigate short-circuit or keep a stale investigation lock.
-        if is_gitlab_followup_request(&user_message) {
+        if !mr_goal_seeded && is_gitlab_followup_request(&user_message) {
             if let Some(task) = session.task.as_mut() {
                 if task.is_gitlab_investigation() {
                     task.status = TaskStatus::Complete;
@@ -452,12 +469,19 @@ impl Agent {
                     .into(),
             });
             // Fall through to the normal LLM tool loop.
-        } else if is_gitlab_failure_request(&user_message) {
+        } else if !mr_goal_seeded && is_gitlab_failure_request(&user_message) {
             let url = extract_gitlab_url(&user_message)
                 .map(|s| s.to_string())
                 .or_else(|| extract_last_gitlab_url_from_messages(&session.messages))
                 .unwrap_or_default();
-            session.task = Some(TaskRunState::gitlab(user_message.clone()));
+            let goal = is_goal_oriented_request(&user_message);
+            // Goal-oriented CI work uses the code-change contract so shell/edit
+            // tools stay available after the seeded investigation.
+            session.task = Some(if goal {
+                TaskRunState::code_change(user_message.clone())
+            } else {
+                TaskRunState::gitlab(user_message.clone())
+            });
             if url.is_empty() {
                 let output = format!(
                     "I need a GitLab target to investigate.\n\n\
@@ -503,17 +527,19 @@ impl Agent {
                 is_error,
             });
             if let Some(task) = session.task.as_mut() {
-                if is_error || output.starts_with("blocked:") {
-                    task.block("credential", output.clone());
-                } else {
-                    for id in ["credential", "pipelines", "jobs", "traces"] {
-                        task.satisfy(
-                            id,
-                            "gitlab_investigate_failed_jobs",
-                            output.lines().take(2).collect::<Vec<_>>().join("; "),
-                        );
+                if !goal {
+                    if is_error || output.starts_with("blocked:") {
+                        task.block("credential", output.clone());
+                    } else {
+                        for id in ["credential", "pipelines", "jobs", "traces"] {
+                            task.satisfy(
+                                id,
+                                "gitlab_investigate_failed_jobs",
+                                output.lines().take(2).collect::<Vec<_>>().join("; "),
+                            );
+                        }
+                        task.complete();
                     }
-                    task.complete();
                 }
             }
             let report = if is_error || output.starts_with("blocked:") {
@@ -533,14 +559,29 @@ impl Agent {
                 tool_calls: None,
             });
             session.touch();
-            emit(AgentEvent::ContentDelta { text: report });
-            emit(AgentEvent::Done);
-            return Ok(());
+            emit(AgentEvent::ContentDelta {
+                text: report.clone(),
+            });
+
+            if goal && !(is_error || output.starts_with("blocked:")) {
+                session.messages.push(Message::System {
+                    content: goal_continuation_contract(&user_message),
+                });
+                // Fall through: keep working toward the user's goal.
+            } else {
+                emit(AgentEvent::Done);
+                return Ok(());
+            }
         }
 
-        if is_code_change_request(&user_message) {
+        if !mr_goal_seeded
+            && session.task.is_none()
+            && (is_code_change_request(&user_message) || is_goal_oriented_request(&user_message))
+        {
             session.task = Some(TaskRunState::code_change(user_message.clone()));
-            session.messages.push(Message::System { content: "This is a contracted code change. Before finalizing, you must: inspect relevant code, make an edit, inspect git_diff, and run a focused successful build or test. Do not claim completion until all four have tool-backed evidence. If verification fails, continue fixing or state a specific blocker.".into() });
+            session.messages.push(Message::System {
+                content: goal_continuation_contract(&user_message),
+            });
         }
 
         if estimate_tokens(&session.messages) > cfg.summarize_threshold {
@@ -612,7 +653,13 @@ impl Agent {
                                 .map(|c| c.description.as_str())
                                 .collect::<Vec<_>>()
                                 .join("; ");
-                            session.messages.push(Message::System { content: format!("Do not answer yet. Required task criteria remain: {pending}. Take the next necessary tool action, or provide a specific tool-backed blocker.") });
+                            session.messages.push(Message::System {
+                                content: format!(
+                                    "Do not stop: the user's goal is not verified yet. Remaining criteria: {pending}. \
+                                     Continue with the next tool action (investigate logs/code, edit, verify). \
+                                     If genuinely blocked, call ask_options with a clear question — never go idle after only a status or lookup."
+                                ),
+                            });
                             emit(AgentEvent::TurnEnd { turn });
                             continue;
                         }
@@ -1523,11 +1570,51 @@ fn is_vague_bug_request(text: &str) -> bool {
     )
 }
 
+fn is_goal_oriented_request(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if is_vague_bug_request(&lower) {
+        return false;
+    }
+    let work = lower.contains("work on")
+        || lower.contains("keep going")
+        || lower.contains("continue on")
+        || lower.contains("drive ");
+    let make_pass = (lower.contains("make ") || lower.contains("get "))
+        && (lower.contains("pass")
+            || lower.contains("green")
+            || lower.contains("succeed")
+            || lower.contains("working"));
+    let fix = lower.contains("fix ")
+        || lower.contains("repair ")
+        || lower.contains("resolve ")
+        || lower.contains("unblock");
+    let land = lower.contains("land ")
+        || lower.contains("get this merged")
+        || lower.contains("merge this");
+    work || make_pass || fix || land
+}
+
+fn goal_continuation_contract(goal: &str) -> String {
+    format!(
+        "User goal (autonomous task — not a one-shot lookup): {goal}\n\
+         Plan: (1) investigate status/failed jobs/logs and related code, \
+         (2) identify the concrete root cause, \
+         (3) propose or apply a fix, \
+         (4) verify with a focused test/build or CI check.\n\
+         After every tool result, ask: is the user's goal achieved? If not, continue.\n\
+         Only stop when the goal is verified done, or you are genuinely blocked and ask via ask_options \
+         (or one precise question). Never stop after merely reporting MR/pipeline status."
+    )
+}
+
 fn is_code_change_request(text: &str) -> bool {
     let lower = text.to_lowercase();
     // Bare ambiguous asks should clarify first, not enter a forced edit contract.
     if is_vague_bug_request(&lower) {
         return false;
+    }
+    if is_goal_oriented_request(text) {
+        return true;
     }
     [
         "fix ",
@@ -1746,6 +1833,24 @@ mod tests {
         assert!(is_code_change_request(
             "Fix the compile error in src/lib.rs namee typo"
         ));
+    }
+
+    #[test]
+    fn work_on_mr_to_make_tests_pass_continues_past_status() {
+        let msg = "work on these to make sidb tests pass https://orahub.oci.oraclecorp.com/rac-docker-dev/oracle-database-operator/-/merge_requests/1117";
+        assert!(is_gitlab_merge_request_request(msg));
+        assert!(is_goal_oriented_request(msg));
+        assert!(is_code_change_request(msg));
+        let contract = goal_continuation_contract(msg);
+        assert!(contract.contains("Never stop after merely reporting"));
+        assert!(contract.contains("investigate"));
+    }
+
+    #[test]
+    fn bare_mr_status_lookup_is_not_goal_oriented() {
+        let msg = "what's the status of https://orahub.oci.oraclecorp.com/g/p/-/merge_requests/1117";
+        assert!(is_gitlab_merge_request_request(msg));
+        assert!(!is_goal_oriented_request(msg));
     }
 
     #[test]
