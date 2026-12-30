@@ -2357,14 +2357,27 @@ async fn finish_inflight(
         apply_agent_event(app, event);
     }
 
-    if abort && !in_flight.handle.is_finished() {
-        in_flight.handle.abort();
-        app.push_output(
-            "[cancelled] agent turn aborted",
-            Style::default().fg(THEME.warning),
-        );
+    // Quit / Esc / Ctrl+C must return immediately: abort the task, give it a
+    // brief moment to unwind, save the session, and never wait on the query.
+    if abort {
+        if !in_flight.handle.is_finished() {
+            in_flight.handle.abort();
+            app.push_output(
+                "[cancelled] agent turn aborted",
+                Style::default().fg(THEME.warning),
+            );
+        }
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            &mut in_flight.handle,
+        )
+        .await;
+        while let Ok(event) = in_flight.rx.try_recv() {
+            apply_agent_event(app, event);
+        }
         app.status = "idle".into();
         app.end_stream();
+        let _ = store.save(session);
         return;
     }
 
@@ -2393,6 +2406,7 @@ async fn finish_inflight(
                 &format!("Agent task failed: {e}"),
                 Style::default().fg(THEME.error),
             );
+            let _ = store.save(session);
         }
         Err(_) => {
             in_flight.handle.abort();
@@ -2400,10 +2414,44 @@ async fn finish_inflight(
                 "[timeout] agent task did not finish; aborted so UI can accept input",
                 Style::default().fg(THEME.warning),
             );
+            let _ = store.save(session);
         }
     }
     app.status = "idle".into();
     app.end_stream();
+}
+
+/// Abort any in-flight turn, drop the queue, save, and mark quit.
+async fn abort_and_quit(
+    app: &mut TuiApp,
+    session: &mut Session,
+    store: &SessionStore,
+    in_flight: &mut Option<InFlight>,
+    queued_prompts: &mut std::collections::VecDeque<String>,
+    approval_resp_tx: &mut Option<UnboundedSender<bool>>,
+    options_resp_tx: &mut Option<UnboundedSender<String>>,
+    should_quit: &mut bool,
+) {
+    queued_prompts.clear();
+    app.status = "saving & exiting…".into();
+    if let Some(running) = in_flight.take() {
+        finish_inflight(
+            app,
+            session,
+            store,
+            running,
+            true,
+            UiChannels {
+                approval: approval_resp_tx,
+                options: options_resp_tx,
+            },
+        )
+        .await;
+    } else {
+        session.todos = app.todos.clone();
+        let _ = store.save(session);
+    }
+    *should_quit = true;
 }
 
 pub async fn run_tui(
@@ -2505,7 +2553,20 @@ pub async fn run_tui(
                         )
                         .await?
                         {
-                            CommandOutcome::Quit => should_quit = true,
+                            CommandOutcome::Quit => {
+                                abort_and_quit(
+                                    &mut app,
+                                    session,
+                                    store,
+                                    &mut in_flight,
+                                    &mut queued_prompts,
+                                    &mut approval_resp_tx,
+                                    &mut options_resp_tx,
+                                    &mut should_quit,
+                                )
+                                .await;
+                                break;
+                            }
                             CommandOutcome::Continue => {}
                         }
                         continue;
@@ -2666,12 +2727,22 @@ pub async fn run_tui(
                 continue;
             }
 
-            // Always leave promptly, including while an approval or options
-            // prompt is waiting for a response.
+            // Always leave promptly, including mid-turn or while an approval /
+            // options prompt is waiting. Abort the agent and save first.
             if key.code == KeyCode::Char('q')
                 && key.modifiers.contains(KeyModifiers::CONTROL)
             {
-                should_quit = true;
+                abort_and_quit(
+                    &mut app,
+                    session,
+                    store,
+                    &mut in_flight,
+                    &mut queued_prompts,
+                    &mut approval_resp_tx,
+                    &mut options_resp_tx,
+                    &mut should_quit,
+                )
+                .await;
                 continue;
             }
 
@@ -2899,7 +2970,18 @@ pub async fn run_tui(
                                     }
                                 }
                                 else {
-                                    should_quit = true;
+                                    // Ctrl+C with nothing running: quit + save.
+                                    abort_and_quit(
+                                        &mut app,
+                                        session,
+                                        store,
+                                        &mut in_flight,
+                                        &mut queued_prompts,
+                                        &mut approval_resp_tx,
+                                        &mut options_resp_tx,
+                                        &mut should_quit,
+                                    )
+                                    .await;
                                 }
                             }
                             KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -3042,7 +3124,7 @@ pub async fn run_tui(
                                 app.push_history(&input);
 
                                 // Slash commands always run immediately — never queue
-                                // behind an in-flight agent turn (/model, /help, …).
+                                // behind an in-flight agent turn (/model, /help, /exit, …).
                                 if input.starts_with('/') {
                                     match handle_slash_command(
                                         &input,
@@ -3056,7 +3138,19 @@ pub async fn run_tui(
                                     )
                                     .await?
                                     {
-                                        CommandOutcome::Quit => should_quit = true,
+                                        CommandOutcome::Quit => {
+                                            abort_and_quit(
+                                                &mut app,
+                                                session,
+                                                store,
+                                                &mut in_flight,
+                                                &mut queued_prompts,
+                                                &mut approval_resp_tx,
+                                                &mut options_resp_tx,
+                                                &mut should_quit,
+                                            )
+                                            .await;
+                                        }
                                         CommandOutcome::Continue => {}
                                     }
                                     continue;
