@@ -41,6 +41,29 @@ pub struct TaskRunState {
 }
 
 impl TaskRunState {
+    pub fn code_change(goal: String) -> Self {
+        Self {
+            goal,
+            status: TaskStatus::Active,
+            criteria: [
+                ("inspect", "Inspect the relevant code before changing it"),
+                ("edit", "Make the requested code change"),
+                ("diff", "Inspect the resulting git diff"),
+                ("verify", "Run a focused build or test that succeeds"),
+            ]
+            .into_iter()
+            .map(|(id, description)| TaskCriterion {
+                id: id.into(),
+                description: description.into(),
+                status: CriterionStatus::Pending,
+                blocker: None,
+            })
+            .collect(),
+            evidence: vec![],
+            blocker: None,
+        }
+    }
+
     pub fn gitlab(goal: String) -> Self {
         Self {
             goal,
@@ -106,6 +129,19 @@ impl TaskRunState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn code_change_task_requires_inspection_edit_diff_and_verification() {
+        let mut task = TaskRunState::code_change("fix the test".into());
+        for id in ["inspect", "edit", "diff"] {
+            task.satisfy(id, "tool", "evidence".into());
+        }
+        task.complete();
+        assert_eq!(task.status, TaskStatus::Active);
+        task.satisfy("verify", "shell", "test passed".into());
+        task.complete();
+        assert_eq!(task.status, TaskStatus::Complete);
+    }
+
     #[test]
     fn gitlab_task_only_completes_after_all_criteria_have_evidence() {
         let mut task = TaskRunState::gitlab("check failures".into());

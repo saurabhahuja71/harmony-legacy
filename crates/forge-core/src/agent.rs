@@ -384,6 +384,11 @@ impl Agent {
             return Ok(());
         }
 
+        if is_code_change_request(&user_message) {
+            session.task = Some(TaskRunState::code_change(user_message.clone()));
+            session.messages.push(Message::System { content: "This is a contracted code change. Before finalizing, you must: inspect relevant code, make an edit, inspect git_diff, and run a focused successful build or test. Do not claim completion until all four have tool-backed evidence. If verification fails, continue fixing or state a specific blocker.".into() });
+        }
+
         if estimate_tokens(&session.messages) > cfg.summarize_threshold {
             session.messages = summarize_messages(&session.messages, 20);
         }
@@ -453,7 +458,7 @@ impl Agent {
                                 .map(|c| c.description.as_str())
                                 .collect::<Vec<_>>()
                                 .join("; ");
-                            session.messages.push(Message::System { content: format!("Do not answer yet. Required investigation criteria remain: {pending}. Call gitlab_investigate_failed_jobs with the GitLab URL from the user request, or state a tool-backed blocker.") });
+                            session.messages.push(Message::System { content: format!("Do not answer yet. Required task criteria remain: {pending}. Take the next necessary tool action, or provide a specific tool-backed blocker.") });
                             emit(AgentEvent::TurnEnd { turn });
                             continue;
                         }
@@ -463,10 +468,28 @@ impl Agent {
                 }
             };
 
+            let call_metadata = calls
+                .iter()
+                .map(|call| {
+                    (
+                        call.id.clone(),
+                        call.function.name.clone(),
+                        call.function.arguments.clone(),
+                    )
+                })
+                .map(|(id, name, arguments)| (id, (name, arguments)))
+                .collect::<std::collections::HashMap<_, _>>();
             let tool_results = self
                 .execute_tools_concurrent(&calls, &emit, &interactivity, session)
                 .await;
             for (call_id, output, is_error) in tool_results {
+                if let Some(task) = session.task.as_mut() {
+                    if task.status == TaskStatus::Active {
+                        if let Some((name, arguments)) = call_metadata.get(&call_id) {
+                            record_code_change_evidence(task, name, arguments, &output, is_error);
+                        }
+                    }
+                }
                 if let Some(task) = session.task.as_mut() {
                     if task.status == TaskStatus::Active
                         && (output.contains("failed_scheduled_pipelines:")
@@ -508,6 +531,23 @@ impl Agent {
             });
         }
 
+        if let Some(task) = session.task.as_mut() {
+            if task.status == TaskStatus::Active {
+                let pending = task
+                    .pending()
+                    .iter()
+                    .map(|criterion| criterion.description.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let message = format!("Task blocked: the turn limit was reached before required evidence was collected: {pending}");
+                task.block("verification", message.clone());
+                session.messages.push(Message::Assistant {
+                    content: Some(message.clone()),
+                    tool_calls: None,
+                });
+                emit(AgentEvent::ContentDelta { text: message });
+            }
+        }
         session.touch();
         emit(AgentEvent::Done);
         Ok(())
@@ -1130,4 +1170,75 @@ fn extract_gitlab_url(text: &str) -> Option<&str> {
     text.split_whitespace()
         .find(|word| word.starts_with("https://") && word.contains("/-/"))
         .map(|word| word.trim_matches(|c: char| ",.;)".contains(c)))
+}
+
+fn is_code_change_request(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "fix ",
+        "implement",
+        "add ",
+        "change ",
+        "update ",
+        "refactor",
+        "stabil",
+        "bug",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn record_code_change_evidence(
+    task: &mut TaskRunState,
+    name: &str,
+    arguments: &str,
+    output: &str,
+    is_error: bool,
+) {
+    if is_error {
+        return;
+    }
+    let summary = output
+        .lines()
+        .next()
+        .unwrap_or("tool completed")
+        .chars()
+        .take(240)
+        .collect::<String>();
+    match name {
+        "read_file" | "grep" | "glob" | "search_codebase" | "code_outline" | "project_index" => {
+            task.satisfy("inspect", name, summary)
+        }
+        "write_file" | "edit_file" => task.satisfy("edit", name, summary),
+        "git_diff" => task.satisfy("diff", name, summary),
+        "shell" => {
+            let command = serde_json::from_str::<serde_json::Value>(arguments)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("command")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default()
+                .to_lowercase();
+            if [
+                "test",
+                "cargo check",
+                "cargo build",
+                "go build",
+                "pytest",
+                "npm run",
+            ]
+            .iter()
+            .any(|needle| command.contains(needle))
+                && !output.to_lowercase().contains("error")
+                && !output.to_lowercase().contains("fail")
+            {
+                task.satisfy("verify", name, summary);
+            }
+        }
+        _ => {}
+    }
+    task.complete();
 }
