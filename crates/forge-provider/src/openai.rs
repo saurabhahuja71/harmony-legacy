@@ -206,9 +206,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .await
             .map_err(|e| ProviderError::Http(e.to_string()))?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::Api(format!("{status}: {text}")));
+            return Err(api_error_from_response(resp).await);
         }
 
         let parsed: ApiChatResponse = resp
@@ -277,8 +275,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             "stream response received"
         );
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::Api(format!("{status}: {text}")));
+            return Err(api_error_from_response(resp).await);
         }
 
         // Buffer the full SSE body before yielding events.
@@ -327,6 +324,63 @@ impl LlmProvider for OpenAiCompatibleProvider {
         }
 
         Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+async fn api_error_from_response(resp: reqwest::Response) -> ProviderError {
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let text = resp.text().await.unwrap_or_default();
+    ProviderError::Api(format_api_error(status.as_u16(), retry_after, &text))
+}
+
+/// Compact provider failure string for retries and the TUI. Avoid dumping full JSON.
+pub(crate) fn format_api_error(status: u16, retry_after: Option<u64>, body: &str) -> String {
+    let mut msg = extract_api_error_message(body)
+        .map(|m| format!("{status}: {m}"))
+        .unwrap_or_else(|| {
+            let brief = body.lines().next().unwrap_or(body).trim();
+            if brief.is_empty() {
+                format!("{status}")
+            } else if brief.len() > 180 {
+                format!("{status}: {}…", &brief[..180])
+            } else {
+                format!("{status}: {brief}")
+            }
+        });
+    if status == 429 || msg.to_ascii_lowercase().contains("resource-exhausted") {
+        if let Some(secs) = retry_after {
+            msg = format!("{msg} retry_after={secs}");
+        } else {
+            msg = format!("{msg} retry_after=30");
+        }
+    } else if let Some(secs) = retry_after {
+        msg = format!("{msg} retry_after={secs}");
+    }
+    msg
+}
+
+fn extract_api_error_message(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let message = value
+        .pointer("/error/message")
+        .or_else(|| value.pointer("/message"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let code = value
+        .pointer("/error/code")
+        .or_else(|| value.pointer("/code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if code.is_empty() {
+        Some(message.to_string())
+    } else {
+        Some(format!("{message} ({code})"))
     }
 }
 
@@ -395,6 +449,16 @@ fn parse_stream_chunk(chunk: StreamChunk) -> Vec<StreamEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_api_error_strips_json_and_adds_retry_after() {
+        let body = r#"{"error":{"message":"Too many tokens per minute","code":"rate_limit"}}"#;
+        let msg = format_api_error(429, Some(45), body);
+        assert!(msg.contains("429"));
+        assert!(msg.contains("Too many tokens per minute"));
+        assert!(msg.contains("retry_after=45"));
+        assert!(!msg.contains('{'));
+    }
 
     #[test]
     fn gpt5_models_use_max_completion_tokens() {

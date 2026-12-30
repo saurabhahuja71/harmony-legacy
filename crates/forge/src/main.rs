@@ -302,8 +302,21 @@ async fn main() -> Result<()> {
                         eprintln!("[tool:end] {name} error={is_error}\n{output}");
                     }
                     AgentEvent::Error { message } => eprintln!("[agent:error] {message}"),
-                    AgentEvent::Retrying { attempt, error } => {
-                        eprintln!("[retry:{attempt}] {error}");
+                    AgentEvent::Retrying {
+                        attempt,
+                        max_attempts,
+                        retry_in_secs,
+                        rate_limited,
+                        error,
+                    } => {
+                        let kind = if rate_limited {
+                            "rate-limited"
+                        } else {
+                            "transient"
+                        };
+                        eprintln!(
+                            "[retry:{attempt}/{max_attempts} {kind} in {retry_in_secs}s] {error}"
+                        );
                     }
                     _ => {}
                 }
