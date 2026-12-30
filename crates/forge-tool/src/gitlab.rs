@@ -116,7 +116,9 @@ fn format_job_failure_report(
             "1. Upgrade the reported packages (often Go `stdlib` via a newer Go toolchain).\n",
         );
         out.push_str("2. Rebuild the scanned image/binary.\n");
-        out.push_str("3. Re-run the pipeline and confirm `trivy-policy-gate` (or equivalent) is green.\n");
+        out.push_str(
+            "3. Ask harmony to retry this job/pipeline with your GitLab token (confirmed before the API call).\n",
+        );
     } else if let Some(ctx) = analysis["context"].as_array() {
         let bullets: Vec<String> = ctx
             .iter()
@@ -142,10 +144,14 @@ fn format_job_failure_report(
             out.push_str(
                 "2. Align the operator watch namespaces with the namespaces the focused snapshot test expects.\n",
             );
-            out.push_str("3. Re-run the failed job and confirm the focused scope check is green.\n");
+            out.push_str(
+                "3. Ask harmony to retry the failed job with your GitLab token (confirmed before the API call).\n",
+            );
         } else {
             out.push_str("1. Inspect the root-cause line and the nearby command that produced it.\n");
-            out.push_str("2. Fix that failure, then re-run the failed job.\n");
+            out.push_str(
+                "2. Fix that failure, then ask harmony to retry the failed job (token + confirmation).\n",
+            );
             if analysis["lint_warning_only"].as_bool() == Some(true) {
                 out.push_str(
                     "3. Early golangci-lint/errcheck findings were warning-only (`GO_LINT_ENFORCE=false`) and did not fail this job.\n",
@@ -202,6 +208,15 @@ pub fn format_trace_analysis_for_display(
     )
 }
 
+fn default_token_variable_names() -> Vec<String> {
+    vec![
+        "GITLAB_TOKEN".into(),
+        "GL_TOKEN".into(),
+        "GITLAB_PRIVATE_TOKEN".into(),
+        "GH_PAT_ORAHUB".into(),
+    ]
+}
+
 fn tokens_from_bashrc(names: &[String]) -> Vec<String> {
     let Some(home) = env::var_os("HOME") else {
         return vec![];
@@ -228,9 +243,36 @@ fn tokens_from_bashrc(names: &[String]) -> Vec<String> {
     }
     tokens
 }
+
 fn token_from_bashrc(names: &[String]) -> Option<String> {
     tokens_from_bashrc(names).into_iter().next()
 }
+
+/// Resolve a GitLab token from the process environment first, then `~/.bashrc`.
+/// Never returns or logs the token value to callers beyond use in API headers.
+pub fn resolve_gitlab_token(names: &[String]) -> Option<String> {
+    let mut candidates = names.to_vec();
+    for extra in default_token_variable_names() {
+        if !candidates.iter().any(|n| n == &extra) {
+            candidates.push(extra);
+        }
+    }
+    for name in &candidates {
+        if let Ok(value) = env::var(name) {
+            let value = value.trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    token_from_bashrc(&candidates)
+}
+
+/// True when a token is available from env or bashrc (value never exposed).
+pub fn gitlab_token_available(names: &[String]) -> bool {
+    resolve_gitlab_token(names).is_some()
+}
+
 fn pipeline_id_from_url(url: &str) -> Option<i64> {
     let path = reqwest::Url::parse(url)
         .ok()?
@@ -239,6 +281,16 @@ fn pipeline_id_from_url(url: &str) -> Option<i64> {
         .to_string();
     let (_, pipeline) = path.split_once("/-/pipelines/")?;
     pipeline.split('/').next()?.parse().ok()
+}
+
+fn job_id_from_url(url: &str) -> Option<i64> {
+    let path = reqwest::Url::parse(url)
+        .ok()?
+        .path()
+        .trim_matches('/')
+        .to_string();
+    let (_, job) = path.split_once("/-/jobs/")?;
+    job.split('/').next()?.parse().ok()
 }
 
 fn project_from_url(url: &str) -> Result<(String, String), ToolError> {
@@ -261,6 +313,92 @@ fn project_from_url(url: &str) -> Result<(String, String), ToolError> {
     Ok((host, before.to_string()))
 }
 
+const ALLOWED_GITLAB_HOST: &str = "orahub.oci.oraclecorp.com";
+
+fn host_not_allowed_result(host: &str) -> ToolResult {
+    ToolResult {
+        output: format!(
+            "blocked: GitLab host `{host}` is not allowed. Use an https://{ALLOWED_GITLAB_HOST}/… project, pipeline, or job URL — or pass project_path + job_id/pipeline_id for that host."
+        ),
+        is_error: true,
+    }
+}
+
+fn missing_credential_message() -> String {
+    format!(
+        "blocked: no GitLab token found in the environment ({}) or ~/.bashrc.\n\
+         Next: export GITLAB_TOKEN / GL_TOKEN, or add `export GITLAB_TOKEN=…` to ~/.bashrc, then ask me to retry or re-investigate.\n\
+         I will not ask you to click Retry in the browser unless you prefer that.",
+        default_token_variable_names().join(", ")
+    )
+}
+
+#[derive(Debug, Clone)]
+struct GitlabTarget {
+    host: String,
+    project: String,
+    pipeline_id: Option<i64>,
+    job_id: Option<i64>,
+}
+
+fn resolve_gitlab_target(args: &Value) -> Result<GitlabTarget, ToolError> {
+    let url = args["url"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let project_path = args["project_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let host_arg = args["host"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pipeline_id = args["pipeline_id"].as_i64().or_else(|| {
+        args["pipeline_id"]
+            .as_str()
+            .and_then(|s| s.trim().parse().ok())
+    });
+    let job_id = args["job_id"]
+        .as_i64()
+        .or_else(|| args["job_id"].as_str().and_then(|s| s.trim().parse().ok()));
+
+    if let Some(url) = url {
+        let (host, project) = project_from_url(url)?;
+        return Ok(GitlabTarget {
+            host,
+            project,
+            pipeline_id: pipeline_id.or_else(|| pipeline_id_from_url(url)),
+            job_id: job_id.or_else(|| job_id_from_url(url)),
+        });
+    }
+
+    let Some(project) = project_path.map(str::to_string) else {
+        return Err(ToolError::InvalidArgs(
+            "Provide an HTTPS GitLab URL, or project_path plus pipeline_id or job_id. Example: {\"project_path\":\"group/proj\",\"job_id\":123} or a …/-/pipelines/<id> / …/-/jobs/<id> URL.".into(),
+        ));
+    };
+    if pipeline_id.is_none() && job_id.is_none() {
+        return Err(ToolError::InvalidArgs(
+            "project_path requires pipeline_id or job_id when no URL is given.".into(),
+        ));
+    }
+    Ok(GitlabTarget {
+        host: host_arg.unwrap_or(ALLOWED_GITLAB_HOST).to_string(),
+        project,
+        pipeline_id,
+        job_id,
+    })
+}
+
+fn token_names_from_args(args: &Value) -> Vec<String> {
+    args["token_variables"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_else(default_token_variable_names)
+}
+
 pub struct CredentialStatusTool;
 #[async_trait]
 impl Tool for CredentialStatusTool {
@@ -268,7 +406,7 @@ impl Tool for CredentialStatusTool {
         "credential_status"
     }
     fn description(&self) -> &str {
-        "Check whether an allowed credential name exists in ~/.bashrc without reading or revealing its value."
+        "Check whether an allowed GitLab credential exists in the environment or ~/.bashrc without reading or revealing its value."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{"variable_names":{"type":"array","items":{"type":"string"}}},"required":["variable_names"]})
@@ -280,7 +418,7 @@ impl Tool for CredentialStatusTool {
             .iter()
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect::<Vec<_>>();
-        let found = token_from_bashrc(&names).is_some();
+        let found = gitlab_token_available(&names);
         Ok(ToolResult {
             output: format!("credential_available: {found}"),
             is_error: !found,
@@ -295,42 +433,59 @@ impl Tool for GitlabInvestigateTool {
         "gitlab_investigate_failed_jobs"
     }
     fn description(&self) -> &str {
-        "Safely investigate recent failed scheduled GitLab pipeline jobs from a GitLab project or schedule URL. It uses configured GitLab token names internally and never reveals credentials."
+        "Safely investigate failed GitLab CI jobs. Accepts a pipeline/job/project HTTPS URL, or project_path plus pipeline_id or job_id. Uses GITLAB_TOKEN / GL_TOKEN / bashrc credentials internally and never reveals them."
     }
     fn parameters_schema(&self) -> Value {
-        json!({"type":"object","properties":{"url":{"type":"string"},"token_variables":{"type":"array","items":{"type":"string"}}},"required":["url"]})
+        json!({
+            "type":"object",
+            "properties":{
+                "url":{"type":"string","description":"HTTPS GitLab project, pipeline, or job URL"},
+                "project_path":{"type":"string","description":"group/project path when no URL is given"},
+                "host":{"type":"string","description":"GitLab host; defaults to the allowed Orahub host"},
+                "pipeline_id":{"type":"integer"},
+                "job_id":{"type":"integer"},
+                "token_variables":{"type":"array","items":{"type":"string"}}
+            }
+        })
     }
     async fn execute(&self, args: Value) -> Result<ToolResult, ToolError> {
-        let url = args["url"]
-            .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("url required".into()))?;
-        let (host, project) = project_from_url(url)?;
-        if host != "orahub.oci.oraclecorp.com" {
-            return Ok(ToolResult {
-                output: "blocked: GitLab host is not allowed by this workflow".into(),
-                is_error: true,
-            });
+        let target = match resolve_gitlab_target(&args) {
+            Ok(t) => t,
+            Err(ToolError::InvalidArgs(msg)) => {
+                return Ok(ToolResult {
+                    output: format!(
+                        "blocked: {msg}\n\
+                         Next: paste an https://{ALLOWED_GITLAB_HOST}/…/-/pipelines/<id> or …/-/jobs/<id> URL, or pass project_path + job_id/pipeline_id."
+                    ),
+                    is_error: true,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if target.host != ALLOWED_GITLAB_HOST {
+            return Ok(host_not_allowed_result(&target.host));
         }
-        let names = args["token_variables"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["GITLAB_TOKEN".into(), "GITLAB_PRIVATE_TOKEN".into()]);
-        let Some(token) = token_from_bashrc(&names) else {
+        let names = token_names_from_args(&args);
+        let Some(token) = resolve_gitlab_token(&names) else {
             return Ok(ToolResult {
-                output: "blocked: no configured GitLab credential variable was found".into(),
+                output: missing_credential_message(),
                 is_error: true,
             });
         };
+        let host = target.host;
+        let project = target.project;
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         let encoded = urlencoding::encode(&project);
-        let requested_pipeline = pipeline_id_from_url(url);
+
+        // Direct job investigation when a job id is known.
+        if let Some(jid) = target.job_id {
+            return investigate_single_job(&client, &host, &project, &encoded, &token, jid).await;
+        }
+
+        let requested_pipeline = target.pipeline_id;
         let endpoint = match requested_pipeline {
             Some(id) => format!("https://{host}/api/v4/projects/{encoded}/pipelines/{id}"),
             None => format!("https://{host}/api/v4/projects/{encoded}/pipelines?source=schedule&status=failed&per_page=5"),
@@ -438,6 +593,258 @@ impl Tool for GitlabInvestigateTool {
     }
 }
 
+async fn investigate_single_job(
+    client: &reqwest::Client,
+    host: &str,
+    project: &str,
+    encoded: &str,
+    token: &str,
+    job_id: i64,
+) -> Result<ToolResult, ToolError> {
+    let job_url = format!("https://{host}/api/v4/projects/{encoded}/jobs/{job_id}");
+    let job_resp = client
+        .get(&job_url)
+        .header("PRIVATE-TOKEN", token)
+        .send()
+        .await
+        .map_err(|e| ToolError::Execution(format!("GitLab job request failed: {e}")))?;
+    if !job_resp.status().is_success() {
+        return Ok(ToolResult {
+            output: format!(
+                "blocked: GitLab job `{job_id}` lookup returned {}.\n\
+                 Next: verify project_path/job_id, or paste the job URL, then retry.",
+                job_resp.status()
+            ),
+            is_error: true,
+        });
+    }
+    let job: Value = job_resp
+        .json()
+        .await
+        .map_err(|e| ToolError::Execution(e.to_string()))?;
+    let name = job["name"].as_str().unwrap_or("unknown");
+    let status = job["status"].as_str().unwrap_or("unknown");
+    let pipeline_id = job["pipeline"]["id"].as_i64().unwrap_or_default();
+    let web = job["pipeline"]["web_url"]
+        .as_str()
+        .or_else(|| job["web_url"].as_str())
+        .unwrap_or("");
+    let trace_url = format!("https://{host}/api/v4/projects/{encoded}/jobs/{job_id}/trace");
+    let trace = client
+        .get(trace_url)
+        .header("PRIVATE-TOKEN", token)
+        .send()
+        .await;
+    match trace {
+        Ok(r) if r.status().is_success() => {
+            let mut body = r.text().await.unwrap_or_default();
+            if body.len() > MAX_TRACE {
+                body = body[body.len() - MAX_TRACE..].to_string();
+            }
+            let analysis = analyze_failure_text(&body, 6);
+            Ok(ToolResult {
+                output: format_job_failure_report(
+                    project, pipeline_id, web, status, job_id, name, &analysis, &body,
+                ),
+                is_error: false,
+            })
+        }
+        Ok(r) => Ok(ToolResult {
+            output: format!(
+                "## Why this job failed\n\n- **Failed job:** `{name}` (`{job_id}`)\n- **Status:** {status}\n- **Trace unavailable:** API {}\n\
+                 Next: check token scopes, or open the job URL in GitLab.",
+                r.status()
+            ),
+            is_error: true,
+        }),
+        Err(e) => Ok(ToolResult {
+            output: format!(
+                "## Why this job failed\n\n- **Failed job:** `{name}` (`{job_id}`)\n- **Trace unavailable:** {e}\n"
+            ),
+            is_error: true,
+        }),
+    }
+}
+
+pub struct GitlabRetryJobTool;
+#[async_trait]
+impl Tool for GitlabRetryJobTool {
+    fn name(&self) -> &str {
+        "gitlab_retry_job"
+    }
+    fn description(&self) -> &str {
+        "Retry a GitLab CI job via the API using env/bashrc credentials. Requires user confirmation in the TUI. Accepts a job URL or project_path + job_id."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type":"object",
+            "properties":{
+                "url":{"type":"string"},
+                "project_path":{"type":"string"},
+                "host":{"type":"string"},
+                "job_id":{"type":"integer"},
+                "token_variables":{"type":"array","items":{"type":"string"}}
+            }
+        })
+    }
+    async fn execute(&self, args: Value) -> Result<ToolResult, ToolError> {
+        let target = match resolve_gitlab_target(&args) {
+            Ok(t) => t,
+            Err(ToolError::InvalidArgs(msg)) => {
+                return Ok(ToolResult {
+                    output: format!("blocked: {msg}"),
+                    is_error: true,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(job_id) = target.job_id else {
+            return Ok(ToolResult {
+                output: format!(
+                    "blocked: gitlab_retry_job needs a job URL (…/-/jobs/<id>) or project_path + job_id.\n\
+                     Next: pass the failed job id from the investigation report, or use gitlab_retry_pipeline."
+                ),
+                is_error: true,
+            });
+        };
+        if target.host != ALLOWED_GITLAB_HOST {
+            return Ok(host_not_allowed_result(&target.host));
+        }
+        let names = token_names_from_args(&args);
+        let Some(token) = resolve_gitlab_token(&names) else {
+            return Ok(ToolResult {
+                output: missing_credential_message(),
+                is_error: true,
+            });
+        };
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let encoded = urlencoding::encode(&target.project);
+        let endpoint = format!(
+            "https://{}/api/v4/projects/{encoded}/jobs/{job_id}/retry",
+            target.host
+        );
+        let response = client
+            .post(endpoint)
+            .header("PRIVATE-TOKEN", token)
+            .send()
+            .await
+            .map_err(|e| ToolError::Execution(format!("GitLab retry failed: {e}")))?;
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Ok(ToolResult {
+                output: format!(
+                    "blocked: GitLab job retry returned {status}.\n\
+                     Next: confirm the token can retry jobs, or retry the whole pipeline with gitlab_retry_pipeline."
+                ),
+                is_error: true,
+            });
+        }
+        let new_id = body["id"].as_i64().unwrap_or(job_id);
+        let name = body["name"].as_str().unwrap_or("job");
+        let web = body["web_url"].as_str().unwrap_or("");
+        Ok(ToolResult {
+            output: format!(
+                "Retried GitLab job `{name}` (was `{job_id}`, new id `{new_id}`) in `{}`.\n{web}",
+                target.project
+            ),
+            is_error: false,
+        })
+    }
+}
+
+pub struct GitlabRetryPipelineTool;
+#[async_trait]
+impl Tool for GitlabRetryPipelineTool {
+    fn name(&self) -> &str {
+        "gitlab_retry_pipeline"
+    }
+    fn description(&self) -> &str {
+        "Retry a GitLab CI pipeline via the API using env/bashrc credentials. Requires user confirmation in the TUI. Accepts a pipeline URL or project_path + pipeline_id."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type":"object",
+            "properties":{
+                "url":{"type":"string"},
+                "project_path":{"type":"string"},
+                "host":{"type":"string"},
+                "pipeline_id":{"type":"integer"},
+                "token_variables":{"type":"array","items":{"type":"string"}}
+            }
+        })
+    }
+    async fn execute(&self, args: Value) -> Result<ToolResult, ToolError> {
+        let target = match resolve_gitlab_target(&args) {
+            Ok(t) => t,
+            Err(ToolError::InvalidArgs(msg)) => {
+                return Ok(ToolResult {
+                    output: format!("blocked: {msg}"),
+                    is_error: true,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(pipeline_id) = target.pipeline_id else {
+            return Ok(ToolResult {
+                output: format!(
+                    "blocked: gitlab_retry_pipeline needs a pipeline URL (…/-/pipelines/<id>) or project_path + pipeline_id.\n\
+                     Next: paste the pipeline URL from the investigation report, or retry a specific job with gitlab_retry_job."
+                ),
+                is_error: true,
+            });
+        };
+        if target.host != ALLOWED_GITLAB_HOST {
+            return Ok(host_not_allowed_result(&target.host));
+        }
+        let names = token_names_from_args(&args);
+        let Some(token) = resolve_gitlab_token(&names) else {
+            return Ok(ToolResult {
+                output: missing_credential_message(),
+                is_error: true,
+            });
+        };
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let encoded = urlencoding::encode(&target.project);
+        let endpoint = format!(
+            "https://{}/api/v4/projects/{encoded}/pipelines/{pipeline_id}/retry",
+            target.host
+        );
+        let response = client
+            .post(endpoint)
+            .header("PRIVATE-TOKEN", token)
+            .send()
+            .await
+            .map_err(|e| ToolError::Execution(format!("GitLab pipeline retry failed: {e}")))?;
+        let status = response.status();
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Ok(ToolResult {
+                output: format!(
+                    "blocked: GitLab pipeline retry returned {status}.\n\
+                     Next: confirm token permissions, or retry a single failed job with gitlab_retry_job."
+                ),
+                is_error: true,
+            });
+        }
+        let new_id = body["id"].as_i64().unwrap_or(pipeline_id);
+        let web = body["web_url"].as_str().unwrap_or("");
+        Ok(ToolResult {
+            output: format!(
+                "Retried GitLab pipeline `{pipeline_id}` → new pipeline `{new_id}` in `{}`.\n{web}",
+                target.project
+            ),
+            is_error: false,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +905,46 @@ mod tests {
         assert!(report.contains("### What to do next"));
         assert!(!report.to_ascii_lowercase().contains("errcheck"));
         assert!(!report.contains("01E"));
+        assert!(report.contains("ask harmony to retry") || report.contains("retry the failed job"));
+    }
+
+    #[test]
+    fn parses_job_and_pipeline_ids_from_urls() {
+        let pipe = "https://orahub.oci.oraclecorp.com/rac-docker-dev/oracle-database-operator/-/pipelines/19467132";
+        let job = "https://orahub.oci.oraclecorp.com/rac-docker-dev/oracle-database-operator/-/jobs/65615326";
+        assert_eq!(pipeline_id_from_url(pipe), Some(19467132));
+        assert_eq!(job_id_from_url(job), Some(65615326));
+        let (host, project) = project_from_url(job).unwrap();
+        assert_eq!(host, ALLOWED_GITLAB_HOST);
+        assert_eq!(project, "rac-docker-dev/oracle-database-operator");
+    }
+
+    #[test]
+    fn resolve_target_accepts_project_path_and_job_id() {
+        let args = json!({
+            "project_path": "rac-docker-dev/oracle-database-operator",
+            "job_id": 65615326
+        });
+        let target = resolve_gitlab_target(&args).unwrap();
+        assert_eq!(target.project, "rac-docker-dev/oracle-database-operator");
+        assert_eq!(target.job_id, Some(65615326));
+        assert_eq!(target.host, ALLOWED_GITLAB_HOST);
+    }
+
+    #[test]
+    fn resolve_target_rejects_empty_args_with_actionable_error() {
+        let err = resolve_gitlab_target(&json!({})).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("project_path") || msg.contains("URL"));
+    }
+
+    #[test]
+    fn resolve_token_prefers_environment() {
+        // SAFETY: test-only env mutation for credential resolution.
+        env::set_var("GITLAB_TOKEN", "test-token-value-not-real");
+        let token = resolve_gitlab_token(&[]);
+        env::remove_var("GITLAB_TOKEN");
+        assert_eq!(token.as_deref(), Some("test-token-value-not-real"));
     }
 }
 
@@ -539,43 +986,37 @@ impl Tool for GitlabMergeRequestStatusTool {
                 is_error: true,
             });
         }
-        let tokens = tokens_from_bashrc(&[
-            "GITLAB_TOKEN".into(),
-            "GITLAB_PRIVATE_TOKEN".into(),
-            "GH_PAT_ORAHUB".into(),
-        ]);
-        if tokens.is_empty() {
+        let names = default_token_variable_names();
+        let Some(token) = resolve_gitlab_token(&names) else {
             return Ok(ToolResult {
-                output: "blocked: no configured GitLab credential variable was found".into(),
+                output: missing_credential_message(),
                 is_error: true,
             });
-        }
+        };
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| ToolError::Execution(e.to_string()))?;
         let encoded = urlencoding::encode(&project);
-        let mut response = None;
-        for token in tokens {
-            let candidate = client
-                .get(format!(
-                    "https://{host}/api/v4/projects/{encoded}/merge_requests/{iid}"
-                ))
-                .header("PRIVATE-TOKEN", token)
-                .send()
-                .await
-                .map_err(|e| ToolError::Execution(format!("GitLab request failed: {e}")))?;
-            if candidate.status().is_success() {
-                response = Some(candidate);
-                break;
-            }
-        }
-        let Some(mr) = response else {
+        let candidate = client
+            .get(format!(
+                "https://{host}/api/v4/projects/{encoded}/merge_requests/{iid}"
+            ))
+            .header("PRIVATE-TOKEN", token)
+            .send()
+            .await
+            .map_err(|e| ToolError::Execution(format!("GitLab request failed: {e}")))?;
+        if !candidate.status().is_success() {
             return Ok(ToolResult {
-                output: "blocked: configured GitLab credentials were rejected".into(),
+                output: format!(
+                    "blocked: GitLab credentials were rejected ({}).\n\
+                     Next: check GITLAB_TOKEN / GL_TOKEN in the environment or ~/.bashrc, then retry.",
+                    candidate.status()
+                ),
                 is_error: true,
             });
-        };
+        }
+        let mr = candidate;
         let mr: Value = mr
             .json()
             .await

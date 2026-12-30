@@ -435,15 +435,41 @@ impl Agent {
             return Ok(());
         }
 
-        if is_gitlab_failure_request(&user_message) {
+        // Follow-ups like "use the token from bashrc and retry" must not re-enter
+        // the investigate short-circuit or keep a stale investigation lock.
+        if is_gitlab_followup_request(&user_message) {
+            if let Some(task) = session.task.as_mut() {
+                if task.is_gitlab_investigation() {
+                    task.status = TaskStatus::Complete;
+                    task.blocker = None;
+                }
+            }
+            session.messages.push(Message::System {
+                content: "The user gave a new GitLab follow-up (token/retry/rerun). Treat it as the current goal. \
+                     Use credential_status, gitlab_retry_job, or gitlab_retry_pipeline with confirmation. \
+                     Prefer acting with available credentials over telling the user to click Retry. \
+                     If something is blocked, explain why once and ask_options for the next step."
+                    .into(),
+            });
+            // Fall through to the normal LLM tool loop.
+        } else if is_gitlab_failure_request(&user_message) {
             let url = extract_gitlab_url(&user_message)
-                .unwrap_or_default()
-                .to_string();
+                .map(|s| s.to_string())
+                .or_else(|| extract_last_gitlab_url_from_messages(&session.messages))
+                .unwrap_or_default();
             session.task = Some(TaskRunState::gitlab(user_message.clone()));
             if url.is_empty() {
-                let output = "Blocked: a GitLab failure investigation requires an HTTPS GitLab project or pipeline URL.".to_string();
+                let output = format!(
+                    "I need a GitLab target to investigate.\n\n\
+                     Provide one of:\n\
+                     - an HTTPS pipeline URL (`…/-/pipelines/<id>`)\n\
+                     - an HTTPS job URL (`…/-/jobs/<id>`)\n\
+                     - `project_path` + `pipeline_id` or `job_id`\n\n\
+                     If you already have a failure report in this session, ask me to retry that job/pipeline with your GitLab token instead of clicking Retry in the browser."
+                );
                 if let Some(task) = session.task.as_mut() {
-                    task.block("credential", output.clone());
+                    task.status = TaskStatus::NeedsUserInput;
+                    task.blocker = Some(output.clone());
                 }
                 session.messages.push(Message::Assistant {
                     content: Some(output.clone()),
@@ -491,7 +517,10 @@ impl Agent {
                 }
             }
             let report = if is_error || output.starts_with("blocked:") {
-                format!("GitLab investigation blocked.\n\n{output}")
+                format!(
+                    "GitLab investigation could not finish.\n\n{output}\n\n\
+                     I will not keep repeating this. Tell me how to proceed (paste a URL, fix the token, or ask to retry a known job)."
+                )
             } else {
                 // Tool output is already a human-readable markdown report.
                 output.clone()
@@ -775,8 +804,14 @@ impl Agent {
         }
     }
 
-    /// Shell commands that deserve a human checkpoint before running.
+    /// Actions that deserve a human checkpoint before running.
     fn requires_approval(&self, call: &ToolCall) -> bool {
+        if matches!(
+            call.function.name.as_str(),
+            "gitlab_retry_job" | "gitlab_retry_pipeline"
+        ) {
+            return true;
+        }
         if call.function.name != "shell" {
             return false;
         }
@@ -849,8 +884,8 @@ impl Agent {
                 continue;
             }
 
-            // Only GitLab investigation tasks lock tools to the dedicated
-            // investigation tool. Code-change tasks must keep normal tools.
+            // GitLab investigation tasks lock out raw shell/HTTP, but allow the
+            // dedicated GitLab + credential + ask_options tools (including retry).
             if session
                 .task
                 .as_ref()
@@ -858,9 +893,13 @@ impl Agent {
                     task.status == TaskStatus::Active && task.is_gitlab_investigation()
                 })
                 .unwrap_or(false)
-                && name != "gitlab_investigate_failed_jobs"
+                && !is_gitlab_task_allowed_tool(&name)
             {
-                let output = "[task contract] GitLab investigations must use gitlab_investigate_failed_jobs; raw shell, grep, and HTTP calls are blocked to prevent credential exposure and incomplete evidence.".to_string();
+                let output = format!(
+                    "[task contract] During a GitLab investigation, use gitlab_investigate_failed_jobs, \
+                     gitlab_retry_job, gitlab_retry_pipeline, credential_status, or ask_options — not `{name}`.\n\
+                     Next: call one of those tools, or ask_options if you need the user to choose."
+                );
                 emit(AgentEvent::ToolCallEnd {
                     name,
                     output: output.clone(),
@@ -872,7 +911,14 @@ impl Agent {
 
             let plan_mode = self.config.read().permission_mode == "plan";
             let permission_mode = self.config.read().permission_mode.clone();
-            let needs_check = if plan_mode {
+            // Retry tools always need confirmation, even in "allow" mode.
+            let force_retry_approval = matches!(
+                name.as_str(),
+                "gitlab_retry_job" | "gitlab_retry_pipeline"
+            );
+            let needs_check = if force_retry_approval {
+                true
+            } else if plan_mode {
                 !Self::is_read_only_tool(&name)
             } else if permission_mode == "allow" {
                 false
@@ -1362,15 +1408,99 @@ fn is_destructive_command(command: &str) -> bool {
         || lower.contains("> /dev/sd")
 }
 
-fn is_gitlab_failure_request(text: &str) -> bool {
+fn is_gitlab_followup_request(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("gitlab")
-        || (lower.contains("pipeline") && (lower.contains("fail") || lower.contains("job")))
+    let retry = lower.contains("retry")
+        || lower.contains("re-run")
+        || lower.contains("rerun")
+        || lower.contains("run again")
+        || lower.contains("run the same")
+        || lower.contains("retrigger");
+    let token = lower.contains("token")
+        || lower.contains("bashrc")
+        || lower.contains("credential")
+        || lower.contains("gl_token")
+        || lower.contains("gitlab_token");
+    let gitlabish = lower.contains("gitlab")
+        || lower.contains("pipeline")
+        || lower.contains("job")
+        || lower.contains("ci ");
+    (retry || token) && gitlabish
 }
+
+/// Deterministic investigate path: user is asking why CI failed / to investigate.
+/// Follow-ups about tokens/retry are excluded so they reach the LLM tool loop.
+fn is_gitlab_failure_request(text: &str) -> bool {
+    if is_gitlab_followup_request(text) {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let has_url = extract_gitlab_url(text).is_some();
+    let investigate = lower.contains("investigat")
+        || lower.contains("why did")
+        || lower.contains("what failed")
+        || lower.contains("root cause")
+        || lower.contains("look into")
+        || lower.contains("check the")
+        || lower.contains("analyze");
+    let failure = lower.contains("fail")
+        || lower.contains("broken")
+        || lower.contains("error")
+        || lower.contains("red");
+    let ci = lower.contains("pipeline")
+        || lower.contains("gitlab")
+        || lower.contains("ci job")
+        || lower.contains("ci/");
+    // A pasted CI URL alone (or with failure wording) still triggers investigate.
+    (has_url && (failure || ci || investigate)) || (investigate && ci) || (failure && ci && investigate)
+}
+
+fn is_gitlab_task_allowed_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "gitlab_investigate_failed_jobs"
+            | "gitlab_retry_job"
+            | "gitlab_retry_pipeline"
+            | "credential_status"
+            | "ask_options"
+            | "todo"
+    )
+}
+
 fn extract_gitlab_url(text: &str) -> Option<&str> {
     text.split_whitespace()
-        .find(|word| word.starts_with("https://") && word.contains("/-/"))
+        .find(|word| {
+            word.starts_with("https://")
+                && (word.contains("/-/pipelines/")
+                    || word.contains("/-/jobs/")
+                    || word.contains("/-/merge_requests/")
+                    || word.contains("/-/"))
+        })
         .map(|word| word.trim_matches(|c: char| ",.;)".contains(c)))
+}
+
+fn extract_last_gitlab_url_from_messages(messages: &[Message]) -> Option<String> {
+    for message in messages.iter().rev() {
+        let content = match message {
+            Message::User { content }
+            | Message::System { content }
+            | Message::Tool { content, .. } => content.as_str(),
+            Message::Assistant {
+                content: Some(content),
+                ..
+            } => content.as_str(),
+            Message::Assistant { content: None, .. } => continue,
+        };
+        if let Some(url) = extract_gitlab_url(content) {
+            return Some(url.to_string());
+        }
+        for line in content.lines() {
+            if let Some(url) = extract_gitlab_url(line) {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn is_vague_bug_request(text: &str) -> bool {
@@ -1536,6 +1666,51 @@ mod tests {
         assert!(backoff(0, true) >= Duration::from_secs(15));
         assert!(backoff(1, true) >= Duration::from_secs(30));
         assert!(backoff(0, false) < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn token_retry_followup_is_not_forced_investigate() {
+        let msg = "use the gitlab token from bashrc and retry the same pipeline again";
+        assert!(is_gitlab_followup_request(msg));
+        assert!(!is_gitlab_failure_request(msg));
+        assert!(!is_gitlab_failure_request(
+            "please click Retry on the GitLab job"
+        ));
+    }
+
+    #[test]
+    fn investigate_with_pipeline_url_still_matches() {
+        let msg = "investigate this failed gitlab pipeline https://orahub.oci.oraclecorp.com/g/p/-/pipelines/19467132";
+        assert!(is_gitlab_failure_request(msg));
+        assert!(!is_gitlab_followup_request(msg));
+    }
+
+    #[test]
+    fn extracts_last_gitlab_url_from_prior_assistant_report() {
+        let messages = vec![
+            Message::User {
+                content: "look at the failure".into(),
+            },
+            Message::Assistant {
+                content: Some(
+                    "## Why\n- **Pipeline URL:**\n  https://orahub.oci.oraclecorp.com/rac-docker-dev/oracle-database-operator/-/pipelines/19467132\n"
+                        .into(),
+                ),
+                tool_calls: None,
+            },
+        ];
+        let url = extract_last_gitlab_url_from_messages(&messages).unwrap();
+        assert!(url.contains("/-/pipelines/19467132"));
+    }
+
+    #[test]
+    fn gitlab_task_allows_retry_and_credential_tools() {
+        assert!(is_gitlab_task_allowed_tool("gitlab_retry_job"));
+        assert!(is_gitlab_task_allowed_tool("gitlab_retry_pipeline"));
+        assert!(is_gitlab_task_allowed_tool("credential_status"));
+        assert!(is_gitlab_task_allowed_tool("ask_options"));
+        assert!(!is_gitlab_task_allowed_tool("shell"));
+        assert!(!is_gitlab_task_allowed_tool("http_request"));
     }
 
     #[test]

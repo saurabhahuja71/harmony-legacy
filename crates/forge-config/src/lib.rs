@@ -250,7 +250,11 @@ fn default_system_prompt() -> String {
      When reading the user's shell configuration, first inspect the active HOME \
      with the shell and read \"$HOME/.bashrc\"; never assume a root home or use \
      a hardcoded user path. For Podman lifecycle work, use plain podman output \
-     without version-sensitive Go templates. Be concise, safe, and production-minded."
+     without version-sensitive Go templates. Be concise, safe, and production-minded. \
+     Follow the latest user message as the current goal; do not keep repeating a prior conclusion after the user gives a new instruction. \
+     If a tool cannot do what was asked, say why in one short sentence and immediately propose the next best action or use ask_options. \
+     For GitLab CI: use gitlab_investigate_failed_jobs, credential_status, gitlab_retry_job, and gitlab_retry_pipeline (retry tools require confirmation). \
+     Prefer using the user's GitLab token from the environment or ~/.bashrc over telling them to click Retry in a browser; never say “click Retry” more than once."
         .into()
 }
 
