@@ -246,7 +246,31 @@ fn render_code_line(
     Line::from(spans)
 }
 
+/// Byte length of a URL starting at `text` (must begin with http:// or https://).
+/// Uses char iteration so multi-byte prefixes like `•` never get sliced mid-codepoint.
+fn url_byte_len(text: &str) -> usize {
+    let mut end = 0;
+    for (j, c) in text.char_indices() {
+        if c.is_whitespace() || matches!(c, ')' | ']' | '}' | '<' | '"' | '\'') {
+            break;
+        }
+        end = j + c.len_utf8();
+    }
+    while end > 0 {
+        let Some(last) = text[..end].chars().last() else {
+            break;
+        };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 /// Split plain text so `http(s)://...` URLs render in link style (blue + underline).
+/// All slicing uses `str::find` / char boundaries — never raw byte increments.
 fn push_text_with_urls(
     spans: &mut Vec<Span<'static>>,
     text: &str,
@@ -260,72 +284,78 @@ fn push_text_with_urls(
     if text.is_empty() {
         return;
     }
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut plain_start = 0;
-    while i < bytes.len() {
-        let rest = &text[i..];
-        let is_url = rest.starts_with("https://") || rest.starts_with("http://");
-        if is_url {
-            if i > plain_start {
+    let mut remaining = text;
+    let mut abs = abs_start;
+    while !remaining.is_empty() {
+        let https = remaining.find("https://");
+        let http = remaining.find("http://");
+        let start = match (https, http) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match start {
+            None => {
                 push_segment(
                     spans,
-                    &text[plain_start..i],
+                    remaining,
                     fg,
                     bg,
                     modifier,
-                    abs_start + plain_start,
+                    abs,
                     sel_start,
                     sel_end,
                 );
+                break;
             }
-            let mut end = i;
-            while end < bytes.len() {
-                let c = bytes[end] as char;
-                // Stop at whitespace or common trailing punctuation.
-                if c.is_whitespace() || matches!(c, ')' | ']' | '}' | '<' | '"' | '\'') {
-                    break;
+            Some(0) => {
+                let end = url_byte_len(remaining);
+                if end == 0 {
+                    // Safety: avoid infinite loop on a pathological token.
+                    let ch = remaining.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    push_segment(
+                        spans,
+                        &remaining[..ch],
+                        fg,
+                        bg,
+                        modifier,
+                        abs,
+                        sel_start,
+                        sel_end,
+                    );
+                    remaining = &remaining[ch..];
+                    abs += ch;
+                    continue;
                 }
-                // Trim a single trailing .,;: if present after the loop via peek.
-                end += 1;
-            }
-            while end > i {
-                let last = bytes[end - 1] as char;
-                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
-                    end -= 1;
-                } else {
-                    break;
-                }
-            }
-            if end > i {
                 push_segment(
                     spans,
-                    &text[i..end],
+                    &remaining[..end],
                     THEME.link,
                     None,
                     Modifier::UNDERLINED,
-                    abs_start + i,
+                    abs,
                     sel_start,
                     sel_end,
                 );
-                plain_start = end;
-                i = end;
-                continue;
+                remaining = &remaining[end..];
+                abs += end;
+            }
+            Some(idx) => {
+                push_segment(
+                    spans,
+                    &remaining[..idx],
+                    fg,
+                    bg,
+                    modifier,
+                    abs,
+                    sel_start,
+                    sel_end,
+                );
+                remaining = &remaining[idx..];
+                abs += idx;
             }
         }
-        i += 1;
-    }
-    if plain_start < text.len() {
-        push_segment(
-            spans,
-            &text[plain_start..],
-            fg,
-            bg,
-            modifier,
-            abs_start + plain_start,
-            sel_start,
-            sel_end,
-        );
     }
 }
 
@@ -3334,5 +3364,37 @@ mod tests {
             .expect("url span");
         assert_eq!(link.style.fg, Some(THEME.link));
         assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn urls_after_multibyte_bullet_do_not_panic() {
+        // Regression: byte-walking sliced inside '•' (3-byte UTF-8).
+        let line = "• gitlab_investigate_failed_jobs {\"url\":\"https://orahub.oci.oraclecorp.com/rac-docker-dev/oracle-database-operator/-/pipelines/19467566\"}";
+        let mut spans = Vec::new();
+        push_text_with_urls(
+            &mut spans,
+            line,
+            THEME.text,
+            None,
+            Modifier::empty(),
+            0,
+            0,
+            0,
+        );
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, line);
+        assert!(spans.iter().any(|s| {
+            s.content.contains("https://orahub.oci.oraclecorp.com")
+                && s.style.fg == Some(THEME.link)
+        }));
+    }
+
+    #[test]
+    fn parse_line_with_bullet_and_url_does_not_panic() {
+        let line = "• gitlab_investigate_failed_jobs {\"url\":\"https://example.com/x\"}";
+        let rendered = parse_line_markdown(line, 0, 0, 0, false, false, THEME.text);
+        let joined: String = rendered.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("https://example.com/x"));
+        assert!(joined.contains('•') || joined.contains("gitlab_investigate"));
     }
 }
