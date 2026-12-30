@@ -1,0 +1,33 @@
+# Harmony through OCI Generative AI GPT-5.6 Sol (separate TPM from Grok).
+[agent]
+model = "openai.gpt-5.6-sol"
+temperature = 0.2
+max_tokens = 16384
+max_turns = 50
+full_auto = false
+permission_mode = "ask"
+instructions_file = "${HOME}/.codex/AGENTS.md"
+system_prompt = "You are Harmony, a precise coding agent. Use tools for evidence, make only requested changes, and report verification results honestly."
+
+[[providers]]
+name = "oci-sol"
+kind = "openai_compatible"
+base_url = "https://inference.generativeai.us-ashburn-1.oci.oraclecloud.com/openai/v1"
+api_key_env = "OCI_GENAI_API_KEY"
+models = ["openai.gpt-5.6-sol", "openai.gpt-5.6-terra", "openai.gpt-5.6-luna", "openai.gpt-5.5"]
+enabled = true
+priority = 1
+
+[providers.headers]
+OpenAI-Project = "${OCI_GENAI_PROJECT_ID}"
+
+[safety]
+workspace_trust_required = true
+restrict_to_workspace = true
+confirm_destructive = true
+
+[tools]
+file_tools = true
+shell = true
+git = true
+search = true
