@@ -1,0 +1,31 @@
+[agent]
+model = "xai.grok-4.7"
+temperature = 0.2
+max_tokens = 16384
+max_turns = 50
+full_auto = false
+permission_mode = "ask"
+instructions_file = "${HOME}/.codex/AGENTS.md"
+system_prompt = "You are Harmony, a precise coding agent. Use tools for evidence, make only requested changes, and report verification results honestly."
+
+[[providers]]
+name = "oci-grok"
+kind = "openai_compatible"
+base_url = "https://inference.generativeai.us-ashburn-1.oci.oraclecloud.com/openai/v1"
+api_key_env = "OCI_GENAI_API_KEY"
+models = ["xai.grok-4.7"]
+enabled = true
+priority = 1
+
+[providers.headers]
+OpenAI-Project = "${OCI_GENAI_PROJECT_ID}"
+
+[safety]
+workspace_trust_required = true
+confirm_destructive = true
+
+[tools]
+file_tools = true
+shell = true
+git = true
+search = true

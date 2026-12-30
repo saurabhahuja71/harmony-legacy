@@ -1,6 +1,6 @@
 use crate::{
-    ollama::OllamaProvider, openai::OpenAiCompatibleProvider, BoxStream, ChatRequest,
-    ChatResponse, LlmProvider, ProviderError, StreamEvent,
+    ollama::OllamaProvider, openai::OpenAiCompatibleProvider, BoxStream, ChatRequest, ChatResponse,
+    LlmProvider, ProviderError, StreamEvent,
 };
 use async_trait::async_trait;
 use forge_config::{ForgeConfig, ProviderConfig, ProviderKind};
@@ -29,7 +29,10 @@ impl ProviderRouter {
     }
 
     pub fn list_providers(&self) -> Vec<String> {
-        self.providers.iter().map(|p| p.name().to_string()).collect()
+        self.providers
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect()
     }
 
     /// Name of the provider configured to serve `model`, or "unknown".
@@ -41,15 +44,12 @@ impl ProviderRouter {
 }
 
 fn build_provider(config: &ProviderConfig) -> Option<Arc<dyn LlmProvider>> {
-    let api_key = config
-        .api_key
-        .clone()
-        .or_else(|| {
-            config
-                .api_key_env
-                .as_ref()
-                .and_then(|env| std::env::var(env).ok())
-        });
+    let api_key = config.api_key.clone().or_else(|| {
+        config
+            .api_key_env
+            .as_ref()
+            .and_then(|env| std::env::var(env).ok())
+    });
 
     match config.kind {
         ProviderKind::Ollama => Some(Arc::new(OllamaProvider::new(
@@ -61,6 +61,7 @@ fn build_provider(config: &ProviderConfig) -> Option<Arc<dyn LlmProvider>> {
             &config.base_url,
             api_key,
             config.models.clone(),
+            ForgeConfig::expanded_provider_headers(config),
         ))),
     }
 }
@@ -102,7 +103,10 @@ impl LlmProvider for ProviderRouter {
         Err(last_error.unwrap_or(ProviderError::NoProviders))
     }
 
-    async fn chat_stream(&self, request: ChatRequest) -> Result<BoxStream<StreamEvent>, ProviderError> {
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> Result<BoxStream<StreamEvent>, ProviderError> {
         if self.providers.is_empty() {
             return Err(ProviderError::NoProviders);
         }

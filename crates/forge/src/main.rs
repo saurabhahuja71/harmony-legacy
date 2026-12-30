@@ -183,6 +183,14 @@ async fn main() -> Result<()> {
     let tools = Arc::new(tool_registry);
 
     let mut forge_config = config.clone();
+    if let Some(path) = &config.agent.instructions_file {
+        let instructions = std::fs::read_to_string(path)
+            .with_context(|| format!("reading instruction file {}", path.display()))?;
+        forge_config.agent.system_prompt = format!(
+            "{}\n\nShared instructions:\n{}",
+            forge_config.agent.system_prompt, instructions
+        );
+    }
     let skills_ctx = if config.tools.skills_context {
         skill_loader.system_context()
     } else {

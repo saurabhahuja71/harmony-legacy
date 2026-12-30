@@ -36,6 +36,15 @@ impl HttpRequestTool {
             return Ok(headers);
         };
         for (name, value) in object {
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "authorization" | "private-token"
+            ) {
+                return Err(ToolError::InvalidArgs(
+                    "credential headers are not allowed; use a purpose-built authenticated tool"
+                        .into(),
+                ));
+            }
             let header_name = HeaderName::try_from(name.as_str())
                 .map_err(|e| ToolError::InvalidArgs(format!("invalid header name: {e}")))?;
             let header_value = value

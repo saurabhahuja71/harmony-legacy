@@ -428,3 +428,15 @@ RUST_LOG=forge=debug forge --trust exec "hello"
 ## License
 
 MIT
+
+## OCI Generative AI Grok
+
+Harmony can use OCI-hosted Grok through its OpenAI-compatible Chat Completions endpoint. Copy or pass `config.oci-grok.toml`, then provide credentials only through the environment:
+
+```bash
+export OCI_GENAI_API_KEY="$(<"$HOME/.oci/oci-genai-iad.key")"
+export OCI_GENAI_PROJECT_ID="your-generative-ai-project-ocid"
+forge --config config.oci-grok.toml --trust
+```
+
+The preset selects `xai.grok-4.7`, sends OCI's required `OpenAI-Project` header, and keeps destructive actions in permission-prompt mode. The local `oh` launcher supplies the same environment without storing credentials in this repository.
