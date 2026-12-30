@@ -8,8 +8,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
-        ScrollbarState, Wrap,
+        Block, Borders, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        Wrap,
     },
     Frame,
 };
@@ -21,6 +21,14 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 
 const TOOL_CARD_COLLAPSE_THRESHOLD: usize = 6;
+
+fn char_boundary_at_or_before(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 fn truncate_str(s: &str, max: usize) -> String {
@@ -908,23 +916,23 @@ impl TuiApp {
             if !card.completed || !card.collapsed {
                 continue;
             }
-            if card.body_start < last || card.body_end > self.output_text.len() {
+            let body_start = char_boundary_at_or_before(&self.output_text, card.body_start);
+            let body_end = char_boundary_at_or_before(&self.output_text, card.body_end);
+            if body_start < last || body_end < body_start {
                 continue;
             }
-            folded.push_str(&self.output_text[last..card.body_start]);
+            folded.push_str(&self.output_text[last..body_start]);
             let fs = folded.len();
-            let line_count = self.output_text[card.body_start..card.body_end]
-                .lines()
-                .count();
+            let line_count = self.output_text[body_start..body_end].lines().count();
             let placeholder = format!("  ··· {line_count} lines (click header to expand)");
             folded.push_str(&placeholder);
             regions.push(FoldRegion {
                 folded_start: fs,
                 folded_end: fs + placeholder.len(),
-                orig_start: card.body_start,
-                orig_end: card.body_end,
+                orig_start: body_start,
+                orig_end: body_end,
             });
-            last = card.body_end;
+            last = body_end;
         }
         if last < self.output_text.len() {
             folded.push_str(&self.output_text[last..]);
@@ -1905,10 +1913,7 @@ fn start_inflight(
                 &mut s,
                 prompt,
                 Some(tx),
-                Interactivity::new(
-                    ApprovalGate::new(approval_rx),
-                    OptionsGate::new(options_rx),
-                ),
+                Interactivity::new(ApprovalGate::new(approval_rx), OptionsGate::new(options_rx)),
             )
             .await;
         (s, result)
@@ -1968,9 +1973,9 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                     card.completed = true;
                     card.is_error = is_error;
                     card.body_end = app.output_text.len();
-                    let line_count = app.output_text[card.body_start..card.body_end]
-                        .lines()
-                        .count();
+                    let body_start = char_boundary_at_or_before(&app.output_text, card.body_start);
+                    let body_end = char_boundary_at_or_before(&app.output_text, card.body_end);
+                    let line_count = app.output_text[body_start..body_end].lines().count();
                     if line_count > TOOL_CARD_COLLAPSE_THRESHOLD {
                         card.collapsed = true;
                         let glyph = "▸";

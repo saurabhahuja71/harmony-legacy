@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +38,9 @@ pub struct AgentConfig {
     /// "ask" (confirm destructive tools) | "allow" | "plan" (propose, never execute).
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Optional shared instruction file appended to the system prompt.
+    #[serde(default)]
+    pub instructions_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +55,9 @@ pub struct ProviderConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Additional HTTP headers for OpenAI-compatible endpoints. Values support `${ENV_VAR}` expansion.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -326,6 +333,7 @@ impl Default for ForgeConfig {
                 api_key_env: None,
                 api_key: None,
                 models: vec!["llama3.2".into()],
+                headers: BTreeMap::new(),
                 enabled: true,
                 priority: 10,
             }],
@@ -348,6 +356,7 @@ impl Default for AgentConfig {
             max_turns: default_max_turns(),
             full_auto: false,
             permission_mode: None,
+            instructions_file: None,
         }
     }
 }
@@ -426,6 +435,7 @@ mod tests {
                 api_key_env: None,
                 api_key: None,
                 models: vec!["gpt-4o".into(), "gpt-4o-mini".into()],
+                headers: BTreeMap::new(),
                 enabled: true,
                 priority: 1,
             },
@@ -436,6 +446,7 @@ mod tests {
                 api_key_env: None,
                 api_key: None,
                 models: vec!["gpt-4o".into(), "llama3.2".into()],
+                headers: BTreeMap::new(),
                 enabled: true,
                 priority: 2,
             },
@@ -464,6 +475,7 @@ mod tests {
             api_key_env: None,
             api_key: None,
             models: vec![],
+            headers: BTreeMap::new(),
             enabled: true,
             priority: 1,
         }];
@@ -551,6 +563,16 @@ impl ForgeConfig {
         if let Some(path) = std::env::var_os("FORGE_AUDIT_LOG_PATH") {
             self.safety.audit_log_path = Some(PathBuf::from(path));
         }
+        if let Some(path) = &self.agent.instructions_file {
+            let value = path.to_string_lossy();
+            let expanded = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+                .expect("valid environment placeholder regex")
+                .replace_all(&value, |caps: &regex::Captures<'_>| {
+                    std::env::var(&caps[1]).unwrap_or_default()
+                })
+                .into_owned();
+            self.agent.instructions_file = Some(PathBuf::from(expanded));
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -560,6 +582,23 @@ impl ForgeConfig {
         let content = toml::to_string_pretty(self)?;
         std::fs::write(path, content)?;
         Ok(())
+    }
+
+    /// Expand `${ENV_VAR}` placeholders in provider header values without storing secrets in TOML.
+    pub fn expanded_provider_headers(provider: &ProviderConfig) -> BTreeMap<String, String> {
+        provider
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let expanded = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+                    .expect("valid environment placeholder regex")
+                    .replace_all(value, |caps: &regex::Captures<'_>| {
+                        std::env::var(&caps[1]).unwrap_or_default()
+                    })
+                    .into_owned();
+                (name.clone(), expanded)
+            })
+            .collect()
     }
 
     pub fn enabled_providers(&self) -> Vec<&ProviderConfig> {

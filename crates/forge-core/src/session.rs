@@ -1,3 +1,4 @@
+use crate::task::TaskRunState;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use forge_provider::Message;
@@ -14,6 +15,8 @@ pub struct Session {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub todos: Vec<TodoItem>,
+    #[serde(default)]
+    pub task: Option<TaskRunState>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub total_tokens: u64,
@@ -51,6 +54,7 @@ impl Session {
             model,
             messages: Vec::new(),
             todos: Vec::new(),
+            task: None,
             created_at: now,
             updated_at: now,
             total_tokens: 0,
@@ -92,8 +96,8 @@ impl SessionStore {
 
     pub fn load(&self, id: &str) -> Result<Session> {
         let path = self.session_path(id);
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("loading session {id}"))?;
+        let content =
+            std::fs::read_to_string(&path).with_context(|| format!("loading session {id}"))?;
         Ok(serde_json::from_str(&content)?)
     }
 

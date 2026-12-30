@@ -5,6 +5,7 @@ use crate::{
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -13,6 +14,7 @@ pub struct OpenAiCompatibleProvider {
     base_url: String,
     api_key: Option<String>,
     models: Vec<String>,
+    headers: BTreeMap<String, String>,
     client: Client,
 }
 
@@ -22,6 +24,7 @@ impl OpenAiCompatibleProvider {
         base_url: impl Into<String>,
         api_key: Option<String>,
         models: Vec<String>,
+        headers: BTreeMap<String, String>,
     ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(300))
@@ -33,6 +36,7 @@ impl OpenAiCompatibleProvider {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
             models,
+            headers,
             client,
         }
     }
@@ -144,6 +148,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         };
 
         let mut req = self.client.post(&url).json(&body);
+        for (name, value) in &self.headers {
+            req = req.header(name, value);
+        }
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
@@ -186,15 +193,21 @@ impl LlmProvider for OpenAiCompatibleProvider {
         Ok(ChatResponse {
             message,
             finish_reason: choice.finish_reason,
-            usage: parsed.usage.map(|u| TokenUsage {
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-                total_tokens: u.total_tokens,
-            }).unwrap_or_default(),
+            usage: parsed
+                .usage
+                .map(|u| TokenUsage {
+                    prompt_tokens: u.prompt_tokens,
+                    completion_tokens: u.completion_tokens,
+                    total_tokens: u.total_tokens,
+                })
+                .unwrap_or_default(),
         })
     }
 
-    async fn chat_stream(&self, request: ChatRequest) -> Result<BoxStream<StreamEvent>, ProviderError> {
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> Result<BoxStream<StreamEvent>, ProviderError> {
         let url = self.endpoint_url();
         let body = ApiChatRequest {
             model: &request.model,
@@ -207,6 +220,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         tracing::debug!(model = %request.model, tool_count = request.tools.len(), message_count = request.messages.len(), "sending streaming chat request");
 
         let mut req = self.client.post(&url).json(&body);
+        for (name, value) in &self.headers {
+            req = req.header(name, value);
+        }
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
@@ -261,7 +277,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
             match serde_json::from_str::<StreamChunk>(data) {
                 Ok(chunk) => {
                     let parsed = parse_stream_chunk(chunk);
-                    tracing::debug!(event_count = parsed.len(), "parsed streaming response chunk");
+                    tracing::debug!(
+                        event_count = parsed.len(),
+                        "parsed streaming response chunk"
+                    );
                     events.extend(parsed);
                 }
                 Err(e) => events.push(StreamEvent::Error(format!("parse error: {e}"))),

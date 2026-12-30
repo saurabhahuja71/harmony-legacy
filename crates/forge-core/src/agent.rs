@@ -2,6 +2,7 @@ use crate::events::AgentEvent;
 use crate::hooks::{HookContext, HookPhase, HookRegistry};
 use crate::session::Session;
 use crate::summarize::{estimate_tokens, summarize_messages};
+use crate::task::{TaskRunState, TaskStatus};
 use anyhow::Result;
 use forge_config::ForgeConfig;
 use forge_provider::{
@@ -306,6 +307,77 @@ impl Agent {
             content: user_message.clone(),
         });
         session.set_title_from_message(&user_message);
+        if is_gitlab_failure_request(&user_message) {
+            let url = extract_gitlab_url(&user_message)
+                .unwrap_or_default()
+                .to_string();
+            session.task = Some(TaskRunState::gitlab(user_message.clone()));
+            if url.is_empty() {
+                let output = "Blocked: a GitLab failure investigation requires an HTTPS GitLab project or pipeline URL.".to_string();
+                if let Some(task) = session.task.as_mut() {
+                    task.block("credential", output.clone());
+                }
+                session.messages.push(Message::Assistant {
+                    content: Some(output.clone()),
+                    tool_calls: None,
+                });
+                emit(AgentEvent::ContentDelta { text: output });
+                emit(AgentEvent::Done);
+                return Ok(());
+            }
+            let arguments = serde_json::json!({"url": url});
+            emit(AgentEvent::ToolCallStart {
+                name: "gitlab_investigate_failed_jobs".into(),
+                arguments: arguments.to_string(),
+            });
+            let result = self
+                .tools
+                .execute("gitlab_investigate_failed_jobs", arguments)
+                .await;
+            let (output, is_error) = match result {
+                Ok(value) => (value.output, value.is_error),
+                Err(error) => (error.to_string(), true),
+            };
+            emit(AgentEvent::ToolCallEnd {
+                name: "gitlab_investigate_failed_jobs".into(),
+                output: output.clone(),
+                is_error,
+            });
+            if let Some(task) = session.task.as_mut() {
+                if is_error || output.starts_with("blocked:") {
+                    task.block("credential", output.clone());
+                } else {
+                    for id in ["credential", "pipelines", "jobs", "traces"] {
+                        task.satisfy(
+                            id,
+                            "gitlab_investigate_failed_jobs",
+                            output.lines().take(2).collect::<Vec<_>>().join("; "),
+                        );
+                    }
+                    task.complete();
+                }
+            }
+            let report = if is_error || output.starts_with("blocked:") {
+                format!("GitLab investigation blocked. {output}")
+            } else {
+                format!(
+                    "GitLab investigation evidence:
+{output}"
+                )
+            };
+            session.messages.push(Message::Tool {
+                tool_call_id: "gitlab_investigate_failed_jobs".into(),
+                content: output,
+            });
+            session.messages.push(Message::Assistant {
+                content: Some(report.clone()),
+                tool_calls: None,
+            });
+            session.touch();
+            emit(AgentEvent::ContentDelta { text: report });
+            emit(AgentEvent::Done);
+            return Ok(());
+        }
 
         if estimate_tokens(&session.messages) > cfg.summarize_threshold {
             session.messages = summarize_messages(&session.messages, 20);
@@ -368,6 +440,19 @@ impl Agent {
             let calls = match tool_calls {
                 Some(c) if !c.is_empty() => c,
                 _ => {
+                    if let Some(task) = &session.task {
+                        if task.status == TaskStatus::Active {
+                            let pending = task
+                                .pending()
+                                .iter()
+                                .map(|c| c.description.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            session.messages.push(Message::System { content: format!("Do not answer yet. Required investigation criteria remain: {pending}. Call gitlab_investigate_failed_jobs with the GitLab URL from the user request, or state a tool-backed blocker.") });
+                            emit(AgentEvent::TurnEnd { turn });
+                            continue;
+                        }
+                    }
                     emit(AgentEvent::TurnEnd { turn });
                     break;
                 }
@@ -377,6 +462,25 @@ impl Agent {
                 .execute_tools_concurrent(&calls, &emit, &interactivity, session)
                 .await;
             for (call_id, output, is_error) in tool_results {
+                if let Some(task) = session.task.as_mut() {
+                    if task.status == TaskStatus::Active
+                        && (output.contains("failed_scheduled_pipelines:")
+                            || output.starts_with("blocked:"))
+                    {
+                        if output.starts_with("blocked:") {
+                            task.block("credential", output.clone());
+                        } else {
+                            for id in ["credential", "pipelines", "jobs", "traces"] {
+                                task.satisfy(
+                                    id,
+                                    "gitlab_investigate_failed_jobs",
+                                    output.lines().take(2).collect::<Vec<_>>().join("; "),
+                                );
+                            }
+                            task.complete();
+                        }
+                    }
+                }
                 let content = if is_error {
                     format!("[tool_error]\n{output}")
                 } else {
@@ -559,6 +663,21 @@ impl Agent {
                     is_error: false,
                 });
                 results.push((call_id, output, false));
+                continue;
+            }
+
+            if matches!(
+                session.task.as_ref().map(|task| &task.status),
+                Some(TaskStatus::Active)
+            ) && name != "gitlab_investigate_failed_jobs"
+            {
+                let output = "[task contract] GitLab investigations must use gitlab_investigate_failed_jobs; raw shell, grep, and HTTP calls are blocked to prevent credential exposure and incomplete evidence.".to_string();
+                emit(AgentEvent::ToolCallEnd {
+                    name,
+                    output: output.clone(),
+                    is_error: true,
+                });
+                results.push((call_id, output, true));
                 continue;
             }
 
@@ -995,4 +1114,15 @@ fn is_destructive_command(command: &str) -> bool {
         || lower.contains("truncate ")
         || lower.contains("chmod 777")
         || lower.contains("> /dev/sd")
+}
+
+fn is_gitlab_failure_request(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("gitlab")
+        || (lower.contains("pipeline") && (lower.contains("fail") || lower.contains("job")))
+}
+fn extract_gitlab_url(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .find(|word| word.starts_with("https://") && word.contains("/-/"))
+        .map(|word| word.trim_matches(|c: char| ",.;)".contains(c)))
 }

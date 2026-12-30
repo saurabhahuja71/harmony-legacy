@@ -20,7 +20,13 @@ pub struct OllamaProvider {
 impl OllamaProvider {
     pub fn new(base_url: impl Into<String>, models: Vec<String>) -> Self {
         let base = base_url.into().trim_end_matches('/').to_string();
-        let inner = OpenAiCompatibleProvider::new("ollama", &base, None, models.clone());
+        let inner = OpenAiCompatibleProvider::new(
+            "ollama",
+            &base,
+            None,
+            models.clone(),
+            Default::default(),
+        );
         let client = Client::builder()
             .timeout(Duration::from_secs(300))
             .build()
@@ -73,7 +79,9 @@ impl LlmProvider for OllamaProvider {
         if self.models.is_empty() {
             return true;
         }
-        self.models.iter().any(|m| m == model || model.starts_with(m))
+        self.models
+            .iter()
+            .any(|m| m == model || model.starts_with(m))
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, ProviderError> {
@@ -81,7 +89,10 @@ impl LlmProvider for OllamaProvider {
         self.inner.chat(request).await
     }
 
-    async fn chat_stream(&self, request: ChatRequest) -> Result<BoxStream<StreamEvent>, ProviderError> {
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> Result<BoxStream<StreamEvent>, ProviderError> {
         let _ = self.ensure_model(&request.model).await;
         self.inner.chat_stream(request).await
     }

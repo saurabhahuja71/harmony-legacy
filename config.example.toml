@@ -92,3 +92,15 @@ summarize_threshold = 100000
 # name = "filesystem"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"]
+
+# OCI Generative AI Grok preset (keep credentials in environment variables):
+# [[providers]]
+# name = "oci-grok"
+# kind = "openai_compatible"
+# base_url = "https://inference.generativeai.us-ashburn-1.oci.oraclecloud.com/openai/v1"
+# api_key_env = "OCI_GENAI_API_KEY"
+# models = ["xai.grok-4.7"]
+# enabled = true
+# priority = 1
+# [providers.headers]
+# OpenAI-Project = "${OCI_GENAI_PROJECT_ID}"
