@@ -731,7 +731,8 @@ impl TuiApp {
             double_click_state: None,
             last_click_type: ClickType::Single,
             yank_buffer: String::new(),
-            mouse_enabled: false,
+            // Interactive mouse capture is on by default so wheel scrolling works immediately.
+            mouse_enabled: true,
             restrict_to_workspace: true,
             input_cursor_idx: 0,
             input_selection_start: None,

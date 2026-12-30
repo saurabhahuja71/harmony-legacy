@@ -5,28 +5,34 @@ use std::{env, fs};
 
 const MAX_TRACE: usize = 8192;
 
-fn token_from_bashrc(names: &[String]) -> Option<String> {
-    let path = env::var_os("HOME")
-        .map(std::path::PathBuf::from)?
-        .join(".bashrc");
-    let content = fs::read_to_string(path).ok()?;
+fn tokens_from_bashrc(names: &[String]) -> Vec<String> {
+    let Some(home) = env::var_os("HOME") else {
+        return vec![];
+    };
+    let Ok(content) = fs::read_to_string(std::path::PathBuf::from(home).join(".bashrc")) else {
+        return vec![];
+    };
+    let mut tokens = Vec::new();
     for line in content.lines() {
         let line = line.trim();
         for name in names {
             let prefix = format!("{name}=");
             let export_prefix = format!("export {name}=");
-            let value = line
+            if let Some(value) = line
                 .strip_prefix(&prefix)
-                .or_else(|| line.strip_prefix(&export_prefix));
-            if let Some(value) = value {
+                .or_else(|| line.strip_prefix(&export_prefix))
+            {
                 let value = value.trim().trim_matches('\'').trim_matches('"');
-                if !value.is_empty() {
-                    return Some(value.to_string());
+                if !value.is_empty() && !tokens.iter().any(|token| token == value) {
+                    tokens.push(value.to_string());
                 }
             }
         }
     }
-    None
+    tokens
+}
+fn token_from_bashrc(names: &[String]) -> Option<String> {
+    tokens_from_bashrc(names).into_iter().next()
 }
 fn pipeline_id_from_url(url: &str) -> Option<i64> {
     let path = reqwest::Url::parse(url)
@@ -241,6 +247,122 @@ impl Tool for GitlabInvestigateTool {
                 }
             }
         }
+        Ok(ToolResult {
+            output: lines.join("\n"),
+            is_error: false,
+        })
+    }
+}
+
+fn merge_request_iid_from_url(url: &str) -> Option<i64> {
+    let path = reqwest::Url::parse(url)
+        .ok()?
+        .path()
+        .trim_matches('/')
+        .to_string();
+    let (_, iid) = path.split_once("/-/merge_requests/")?;
+    iid.split('/').next()?.parse().ok()
+}
+
+pub struct GitlabMergeRequestStatusTool;
+#[async_trait]
+impl Tool for GitlabMergeRequestStatusTool {
+    fn name(&self) -> &str {
+        "gitlab_merge_request_status"
+    }
+    fn description(&self) -> &str {
+        "Safely report the exact status of an Orahub GitLab merge request. Uses configured credentials internally and returns a concise summary."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})
+    }
+    async fn execute(&self, args: Value) -> Result<ToolResult, ToolError> {
+        let url = args["url"]
+            .as_str()
+            .ok_or_else(|| ToolError::InvalidArgs("url required".into()))?;
+        let (host, project) = project_from_url(url)?;
+        let Some(iid) = merge_request_iid_from_url(url) else {
+            return Err(ToolError::InvalidArgs(
+                "GitLab merge request URL required".into(),
+            ));
+        };
+        if host != "orahub.oci.oraclecorp.com" {
+            return Ok(ToolResult {
+                output: "blocked: GitLab host is not allowed by this workflow".into(),
+                is_error: true,
+            });
+        }
+        let tokens = tokens_from_bashrc(&[
+            "GITLAB_TOKEN".into(),
+            "GITLAB_PRIVATE_TOKEN".into(),
+            "GH_PAT_ORAHUB".into(),
+        ]);
+        if tokens.is_empty() {
+            return Ok(ToolResult {
+                output: "blocked: no configured GitLab credential variable was found".into(),
+                is_error: true,
+            });
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let encoded = urlencoding::encode(&project);
+        let mut response = None;
+        for token in tokens {
+            let candidate = client
+                .get(format!(
+                    "https://{host}/api/v4/projects/{encoded}/merge_requests/{iid}"
+                ))
+                .header("PRIVATE-TOKEN", token)
+                .send()
+                .await
+                .map_err(|e| ToolError::Execution(format!("GitLab request failed: {e}")))?;
+            if candidate.status().is_success() {
+                response = Some(candidate);
+                break;
+            }
+        }
+        let Some(mr) = response else {
+            return Ok(ToolResult {
+                output: "blocked: configured GitLab credentials were rejected".into(),
+                is_error: true,
+            });
+        };
+        let mr: Value = mr
+            .json()
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        let pipeline = mr.get("head_pipeline").cloned().unwrap_or(Value::Null);
+        let lines = vec![
+            format!("MR !{iid}: {}", mr["title"].as_str().unwrap_or("untitled")),
+            format!("state: {}", mr["state"].as_str().unwrap_or("unknown")),
+            format!(
+                "merge_status: {}",
+                mr["detailed_merge_status"]
+                    .as_str()
+                    .or_else(|| mr["merge_status"].as_str())
+                    .unwrap_or("unknown")
+            ),
+            format!(
+                "conflicts: {}",
+                mr["has_conflicts"].as_bool().unwrap_or(false)
+            ),
+            format!(
+                "source -> target: {} -> {}",
+                mr["source_branch"].as_str().unwrap_or(""),
+                mr["target_branch"].as_str().unwrap_or("")
+            ),
+            format!(
+                "head_pipeline: {} ({})",
+                pipeline["id"]
+                    .as_i64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "none".into()),
+                pipeline["status"].as_str().unwrap_or("none")
+            ),
+            format!("url: {}", mr["web_url"].as_str().unwrap_or(url)),
+        ];
         Ok(ToolResult {
             output: lines.join("\n"),
             is_error: false,

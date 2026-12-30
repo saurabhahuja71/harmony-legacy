@@ -108,6 +108,7 @@ impl ToolRegistry {
 
         registry.register(Arc::new(super::gitlab::CredentialStatusTool));
         registry.register(Arc::new(super::gitlab::GitlabInvestigateTool));
+        registry.register(Arc::new(super::gitlab::GitlabMergeRequestStatusTool));
         registry.register(Arc::new(super::interactive::TodoTool::new()));
         registry.register(Arc::new(super::interactive::AskOptionsTool::new()));
 
