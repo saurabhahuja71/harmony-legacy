@@ -1,4 +1,8 @@
 use crate::theme::THEME;
+use crate::tool_display::{
+    format_tool_detail, humanize_provider_error, summarize_tool_output,
+    TOOL_CARD_COLLAPSE_THRESHOLD,
+};
 use anyhow::Result;
 use forge_core::{
     Agent, AgentEvent, ApprovalGate, Interactivity, OptionsGate, Session, SessionStore, TodoItem,
@@ -19,8 +23,6 @@ use std::io;
 use std::time::Instant;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
-
-const TOOL_CARD_COLLAPSE_THRESHOLD: usize = 6;
 
 fn char_boundary_at_or_before(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
@@ -727,6 +729,8 @@ struct ToolCard {
     body_start: usize,
     /// Byte offset just past the body (exclusive).
     body_end: usize,
+    /// One-line summary used in the collapsed placeholder.
+    summary: String,
     collapsed: bool,
     is_error: bool,
     completed: bool,
@@ -843,7 +847,7 @@ impl TuiApp {
             .unwrap_or(0);
         Self {
             input: String::new(),
-            output_text: "Forge ready. Type a message or /help for commands.\n".into(),
+            output_text: "Harmony ready. Type a message or /help for commands.\n".into(),
             status: "idle".into(),
             model: session.model.clone(),
             provider: "unknown".into(),
@@ -1052,8 +1056,20 @@ impl TuiApp {
             }
             folded.push_str(&self.output_text[last..body_start]);
             let fs = folded.len();
-            let line_count = self.output_text[body_start..body_end].lines().count();
-            let placeholder = format!("  ··· {line_count} lines (click header to expand)");
+            let line_count = self.output_text[body_start..body_end]
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count();
+            // Never show empty expanders ("0 lines").
+            if line_count == 0 {
+                last = body_end;
+                continue;
+            }
+            let placeholder = if card.summary.is_empty() {
+                format!("  ··· {line_count} lines · click header to expand")
+            } else {
+                format!("  ··· {} · click header to expand", card.summary)
+            };
             folded.push_str(&placeholder);
             regions.push(FoldRegion {
                 folded_start: fs,
@@ -1102,17 +1118,25 @@ impl TuiApp {
     /// Toggle a completed tool card when `char_idx` is inside its header. Returns
     /// true when a card was toggled (callers should skip starting a selection).
     fn toggle_tool_card_at(&mut self, char_idx: usize) -> bool {
-        let target = self
-            .tool_cards
-            .iter()
-            .position(|c| c.completed && char_idx >= c.header_start && char_idx < c.header_end);
+        let target = self.tool_cards.iter().position(|c| {
+            c.completed
+                && c.body_end > c.body_start
+                && char_idx >= c.header_start
+                && char_idx < c.header_end
+        });
         if let Some(idx) = target {
             let card = &mut self.tool_cards[idx];
             card.collapsed = !card.collapsed;
             let glyph = if card.collapsed { "▸" } else { "▾" };
-            self.output_text
-                .replace_range(card.header_start..card.header_start + glyph.len(), glyph);
-            true
+            let hs = char_boundary_at_or_before(&self.output_text, card.header_start);
+            let first = self.output_text[hs..].chars().next();
+            if matches!(first, Some('▾') | Some('▸')) {
+                let old_len = first.unwrap().len_utf8();
+                self.output_text.replace_range(hs..hs + old_len, glyph);
+                true
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -1547,7 +1571,7 @@ impl TuiApp {
         };
         let header = Paragraph::new(Line::from(vec![
             Span::styled(
-                " Forge ",
+                " Harmony ",
                 Style::default()
                     .fg(THEME.text_accent)
                     .add_modifier(Modifier::BOLD),
@@ -2069,8 +2093,12 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
         }
         AgentEvent::ToolCallStart { name, arguments } => {
             app.end_stream();
-            let args_short = truncate_str(&arguments, 120);
-            let header = format!("▾ {name} {args_short}");
+            let args_short = truncate_str(&arguments, 80);
+            let header = if args_short.is_empty() {
+                format!("… {name}")
+            } else {
+                format!("… {name} · {args_short}")
+            };
             app.ensure_newline();
             let header_start = app.output_text.len();
             app.output_text.push_str(&header);
@@ -2083,11 +2111,13 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                 header_end,
                 body_start,
                 body_end: body_start,
+                summary: String::new(),
                 collapsed: false,
                 is_error: false,
                 completed: false,
             });
             app.pending_tool_cards.push_back(card_idx);
+            app.status = format!("running {name}…");
         }
         AgentEvent::ToolCallEnd {
             name,
@@ -2096,25 +2126,59 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
         } => {
             app.end_stream();
             if let Some(card_idx) = app.pending_tool_cards.pop_front() {
-                let body = format_tool_body(&name, &output, is_error);
-                app.output_text.push_str(&body);
-                if let Some(card) = app.tool_cards.get_mut(card_idx) {
-                    card.completed = true;
-                    card.is_error = is_error;
-                    card.body_end = app.output_text.len();
-                    let body_start = char_boundary_at_or_before(&app.output_text, card.body_start);
-                    let body_end = char_boundary_at_or_before(&app.output_text, card.body_end);
-                    let line_count = app.output_text[body_start..body_end].lines().count();
-                    if line_count > TOOL_CARD_COLLAPSE_THRESHOLD {
-                        card.collapsed = true;
-                        let glyph = "▸";
-                        app.output_text.replace_range(
-                            card.header_start..card.header_start + glyph.len(),
-                            glyph,
-                        );
+                let summary = summarize_tool_output(&name, &output, is_error);
+                let detail = format_tool_detail(&output);
+                let detail_lines = detail.lines().filter(|l| !l.trim().is_empty()).count();
+                let mark = if is_error { "✖" } else { "✔" };
+                let collapse = detail_lines > 0
+                    && (detail_lines > TOOL_CARD_COLLAPSE_THRESHOLD
+                        || !is_error
+                        || detail_lines > 1);
+                let new_header = if collapse {
+                    format!("▸ {mark} {name} · {summary}")
+                } else {
+                    format!("{mark} {name} · {summary}")
+                };
+
+                let (hs, he) = {
+                    let card = &app.tool_cards[card_idx];
+                    (
+                        char_boundary_at_or_before(&app.output_text, card.header_start),
+                        char_boundary_at_or_before(&app.output_text, card.header_end),
+                    )
+                };
+                if hs < he && he <= app.output_text.len() {
+                    let delta = new_header.len() as isize - (he - hs) as isize;
+                    app.output_text.replace_range(hs..he, &new_header);
+                    {
+                        let card = &mut app.tool_cards[card_idx];
+                        card.header_start = hs;
+                        card.header_end = hs + new_header.len();
+                        card.body_start = (card.body_start as isize + delta).max(0) as usize;
+                        card.body_end = card.body_start;
+                        card.summary = summary.clone();
+                        card.is_error = is_error;
+                    }
+                    for later in app.tool_cards.iter_mut().skip(card_idx + 1) {
+                        later.header_start = (later.header_start as isize + delta).max(0) as usize;
+                        later.header_end = (later.header_end as isize + delta).max(0) as usize;
+                        later.body_start = (later.body_start as isize + delta).max(0) as usize;
+                        later.body_end = (later.body_end as isize + delta).max(0) as usize;
                     }
                 }
+
+                app.output_text.push_str(&detail);
+                if let Some(card) = app.tool_cards.get_mut(card_idx) {
+                    card.completed = true;
+                    card.body_end = app.output_text.len();
+                    card.collapsed = collapse;
+                }
             }
+            app.status = if is_error {
+                format!("{name} failed")
+            } else {
+                "idle".into()
+            };
             app.trim_output_if_needed();
         }
         AgentEvent::ApprovalRequest {
@@ -2159,19 +2223,42 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
             app.todos = items;
             app.todo_selected = app.todo_selected.min(app.todos.len().saturating_sub(1));
         }
-        AgentEvent::Retrying { attempt, error } => {
+        AgentEvent::Retrying {
+            attempt,
+            max_attempts,
+            retry_in_secs,
+            rate_limited,
+            error,
+        } => {
             app.end_stream();
+            let brief = humanize_provider_error(&error);
+            app.status = if rate_limited {
+                format!(
+                    "Rate limited — retrying in {retry_in_secs}s… ({attempt}/{max_attempts})"
+                )
+            } else {
+                format!(
+                    "Transient error — retrying in {retry_in_secs}s… ({attempt}/{max_attempts})"
+                )
+            };
+            // One quiet status line; never dump raw provider JSON into the transcript.
             app.push_output(
-                &format!("↻ retry {attempt}: {error}"),
-                Style::default().fg(THEME.text_muted),
+                &format!("↻ {brief} — retry {attempt}/{max_attempts} in {retry_in_secs}s"),
+                Style::default().fg(THEME.warning),
             );
         }
         AgentEvent::Error { message } => {
             app.end_stream();
+            let clean = if message.to_ascii_lowercase().contains("rate limited") {
+                message
+            } else {
+                humanize_provider_error(&message)
+            };
             app.push_output(
-                &format!("[error] {message}"),
+                &format!("[error] {clean}"),
                 Style::default().fg(THEME.error),
             );
+            app.status = "error".into();
         }
         AgentEvent::TokenUsage {
             prompt,
@@ -2198,28 +2285,6 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
         _ => {}
     }
     false
-}
-
-/// Render the body of a completed tool card: a status line plus indented result.
-fn format_tool_body(name: &str, output: &str, is_error: bool) -> String {
-    let output = truncate_str(output, 4000);
-    let line_count = output.lines().count();
-    let mut body = String::new();
-    if is_error {
-        body.push_str(&format!("  ✖ {name} failed: {output}\n"));
-    } else if line_count > 1 {
-        body.push_str(&format!(
-            "  ✔ {name} completed ({line_count} lines of output)\n"
-        ));
-        for line in output.lines() {
-            body.push_str("  ");
-            body.push_str(line);
-            body.push('\n');
-        }
-    } else {
-        body.push_str(&format!("  ✔ {name} completed: {output}\n"));
-    }
-    body
 }
 
 async fn finish_inflight(

@@ -44,6 +44,13 @@ pub enum AgentEvent {
     /// A provider call failed transiently and is being retried.
     Retrying {
         attempt: u32,
+        /// Total attempts that will be tried (including the failed one).
+        max_attempts: u32,
+        /// Sleep before the next attempt.
+        retry_in_secs: u64,
+        /// True when this looks like a 429 / TPM / quota limit.
+        rate_limited: bool,
+        /// Raw provider error (for logs); the TUI should prefer a short status.
         error: String,
     },
     TurnEnd {

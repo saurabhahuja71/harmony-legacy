@@ -11,11 +11,15 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum SafetyError {
-    #[error("path escapes workspace: {0}")]
+    #[error(
+        "blocked: path escapes workspace ({0}). Use a path under the current workspace."
+    )]
     PathEscape(String),
     #[error("workspace not trusted: {0}")]
     UntrustedWorkspace(String),
-    #[error("command not allowed: {0}")]
+    #[error(
+        "blocked: command not allowed ({0}). Prefer read_file/search/git tools, or ask for approval."
+    )]
     CommandDenied(String),
     #[error("destructive action requires confirmation: {0}")]
     ConfirmationRequired(String),
