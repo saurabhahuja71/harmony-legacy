@@ -333,6 +333,22 @@ impl Agent {
             content: user_message.clone(),
         });
         session.set_title_from_message(&user_message);
+
+        // Ambiguous bug reports: ask for evidence instead of inventing a fix.
+        if is_vague_bug_request(&user_message) {
+            let output = "I need a clarifying detail before changing code. Which bug should I fix — please share a failing test, compiler/clippy error, panic/stack trace, or the expected versus actual behavior?".to_string();
+            session.messages.push(Message::Assistant {
+                content: Some(output.clone()),
+                tool_calls: None,
+            });
+            session.touch();
+            emit(AgentEvent::ContentDelta {
+                text: output.clone(),
+            });
+            emit(AgentEvent::Done);
+            return Ok(());
+        }
+
         if is_gitlab_merge_request_request(&user_message) {
             let url = extract_gitlab_url(&user_message)
                 .unwrap_or_default()
@@ -786,10 +802,16 @@ impl Agent {
                 continue;
             }
 
-            if matches!(
-                session.task.as_ref().map(|task| &task.status),
-                Some(TaskStatus::Active)
-            ) && name != "gitlab_investigate_failed_jobs"
+            // Only GitLab investigation tasks lock tools to the dedicated
+            // investigation tool. Code-change tasks must keep normal tools.
+            if session
+                .task
+                .as_ref()
+                .map(|task| {
+                    task.status == TaskStatus::Active && task.is_gitlab_investigation()
+                })
+                .unwrap_or(false)
+                && name != "gitlab_investigate_failed_jobs"
             {
                 let output = "[task contract] GitLab investigations must use gitlab_investigate_failed_jobs; raw shell, grep, and HTTP calls are blocked to prevent credential exposure and incomplete evidence.".to_string();
                 emit(AgentEvent::ToolCallEnd {
@@ -1249,8 +1271,32 @@ fn extract_gitlab_url(text: &str) -> Option<&str> {
         .map(|word| word.trim_matches(|c: char| ",.;)".contains(c)))
 }
 
+fn is_vague_bug_request(text: &str) -> bool {
+    let trimmed = text
+        .to_lowercase()
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_string();
+    matches!(
+        trimmed.as_str(),
+        "fix the bug"
+            | "fix the bug in this project"
+            | "fix it"
+            | "fix this"
+            | "fix a bug"
+            | "there is a bug"
+            | "fix"
+            | "fix bugs"
+            | "please fix the bug"
+    )
+}
+
 fn is_code_change_request(text: &str) -> bool {
     let lower = text.to_lowercase();
+    // Bare ambiguous asks should clarify first, not enter a forced edit contract.
+    if is_vague_bug_request(&lower) {
+        return false;
+    }
     [
         "fix ",
         "implement",
@@ -1288,6 +1334,11 @@ fn record_code_change_evidence(
         }
         "write_file" | "edit_file" => task.satisfy("edit", name, summary),
         "git_diff" => task.satisfy("diff", name, summary),
+        "run_tests" => {
+            if verification_output_succeeded(output) {
+                task.satisfy("verify", name, summary);
+            }
+        }
         "shell" => {
             let command = serde_json::from_str::<serde_json::Value>(arguments)
                 .ok()
@@ -1303,14 +1354,14 @@ fn record_code_change_evidence(
                 "test",
                 "cargo check",
                 "cargo build",
+                "cargo clippy",
                 "go build",
                 "pytest",
                 "npm run",
             ]
             .iter()
             .any(|needle| command.contains(needle))
-                && !output.to_lowercase().contains("error")
-                && !output.to_lowercase().contains("fail")
+                && verification_output_succeeded(output)
             {
                 task.satisfy("verify", name, summary);
             }
@@ -1318,6 +1369,29 @@ fn record_code_change_evidence(
         _ => {}
     }
     task.complete();
+}
+
+/// Accept successful verification output. Avoid false negatives from phrases
+/// like "0 failed" that contain the substring "fail".
+fn verification_output_succeeded(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    if lower.contains("exit_code: 0") || lower.contains("\"exit_code\":0") {
+        return true;
+    }
+    if lower.contains("test result: ok") || lower.contains("finished `test`") {
+        return true;
+    }
+    if lower.contains("finished `dev`") || lower.contains("finished release") {
+        return true;
+    }
+    let failed_tests = lower.contains("failed;")
+        && !lower.contains("0 failed")
+        && !lower.contains("0 failed;");
+    let errorish = lower.contains("error[")
+        || lower.contains("error:")
+        || lower.contains("panicked")
+        || failed_tests;
+    !errorish
 }
 
 fn is_gitlab_merge_request_request(text: &str) -> bool {
@@ -1367,5 +1441,25 @@ mod tests {
         let err = ProviderError::Api("500 internal server error".into());
         assert!(is_retriable(&err));
         assert!(!is_rate_limited(&err));
+    }
+
+    #[test]
+    fn vague_fix_the_bug_is_not_auto_contracted() {
+        assert!(is_vague_bug_request("Fix the bug in this project."));
+        assert!(!is_code_change_request("Fix the bug in this project."));
+        assert!(!is_code_change_request("fix the bug"));
+        assert!(is_code_change_request(
+            "Fix the compile error in src/lib.rs namee typo"
+        ));
+    }
+
+    #[test]
+    fn verification_accepts_zero_failed_phrasing() {
+        assert!(verification_output_succeeded(
+            "test result: ok. 2 passed; 0 failed; 0 ignored"
+        ));
+        assert!(!verification_output_succeeded(
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored"
+        ));
     }
 }
