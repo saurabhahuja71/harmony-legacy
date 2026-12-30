@@ -4,6 +4,7 @@ use crate::session::Session;
 use crate::summarize::{estimate_tokens, summarize_messages};
 use crate::task::{TaskRunState, TaskStatus};
 use anyhow::Result;
+use chrono::Utc;
 use forge_config::ForgeConfig;
 use forge_provider::{
     ChatRequest, FunctionCall, LlmProvider, Message, ProviderError, ProviderRouter, StreamEvent,
@@ -381,6 +382,69 @@ impl Agent {
             content: user_message.clone(),
         });
         session.set_title_from_message(&user_message);
+
+        // Durable long-running / polling goals (persist across turns & resume).
+        if crate::long_running::is_stop_long_running_request(&user_message) {
+            if let Some(goal) = session.long_running_goal.as_mut() {
+                goal.cancelled = true;
+                goal.paused = false;
+            }
+            let output = "Stopped the long-running poll/fix loop.".to_string();
+            session.messages.push(Message::Assistant {
+                content: Some(output.clone()),
+                tool_calls: None,
+            });
+            session.touch();
+            emit(AgentEvent::ContentDelta { text: output });
+            emit(AgentEvent::Done);
+            return Ok(());
+        }
+        if let Some(goal) = crate::long_running::parse_long_running_goal(&user_message, Utc::now())
+        {
+            session.long_running_goal = Some(goal);
+            session.messages.push(Message::System {
+                content: format!(
+                    "A durable long-running goal is now active until {}. Poll interval {}s. \
+                     Persist this goal across turns. After each cycle: check status → if failing investigate/fix/retry → if green confirm. \
+                     Do not go idle while the goal is active unless ask_options is required. \
+                     User can stop with /stop or “stop polling”.",
+                    session
+                        .long_running_goal
+                        .as_ref()
+                        .map(|g| g.ends_at.to_rfc3339())
+                        .unwrap_or_default(),
+                    session
+                        .long_running_goal
+                        .as_ref()
+                        .map(|g| g.poll_interval_secs)
+                        .unwrap_or(180)
+                ),
+            });
+        } else if let Some(goal) = session.long_running_goal.as_mut() {
+            let now = Utc::now();
+            if goal.cancelled || goal.is_expired(now) {
+                // leave in place for status, but do not inject cycle contract
+            } else if !user_message.starts_with("[long-running poll cycle") {
+                // User sent a mid-loop instruction: keep goal, unpause if they continue work.
+                goal.paused = false;
+            }
+        }
+        if let Some(goal) = session.long_running_goal.as_mut() {
+            let now = Utc::now();
+            if goal.is_active(now) && user_message.starts_with("[long-running poll cycle") {
+                goal.cycle = goal.cycle.saturating_add(1);
+                goal.last_check_at = Some(now);
+                session.messages.push(Message::System {
+                    content: format!(
+                        "Long-running poll cycle {}. Goal still active until {}. \
+                         Check target status first. If failing, continue investigate→fix→verify. \
+                         If green, say so clearly. If blocked, ask_options and the loop will pause.",
+                        goal.cycle,
+                        goal.ends_at.format("%Y-%m-%d %H:%M UTC")
+                    ),
+                });
+            }
+        }
 
         // Ambiguous bug reports: ask for evidence instead of inventing a fix.
         if is_vague_bug_request(&user_message) {
