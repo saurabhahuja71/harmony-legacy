@@ -47,7 +47,19 @@ pub fn analyze_failure_text(text: &str, context_lines: usize) -> Value {
         .iter()
         .any(|signal| lower.contains(signal));
         let configuration_assignment = line.contains('=') && !explicit_failure;
+        let success_evidence = [
+            " passed",
+            "healthy",
+            "success",
+            "exit_code=0",
+            "exit code 0",
+            "retaining the current",
+        ]
+        .iter()
+        .any(|signal| lower.contains(signal))
+            && !lower.contains("assertion failed");
         !configuration_assignment
+            && !success_evidence
             && SIGNALS.iter().any(|signal| lower.contains(signal))
             && !GENERIC
                 .iter()
@@ -146,6 +158,14 @@ mod tests {
     #[test]
     fn ignores_timeout_configuration_before_real_failure() {
         let out = analyze_failure_text("E2E_RESOURCE_TIMEOUT=600s\nssh: Permission denied (publickey).\nERROR: Job failed: exit status 1", 2);
+        assert!(out["first_meaningful_error"]
+            .as_str()
+            .unwrap()
+            .contains("Permission denied"));
+    }
+    #[test]
+    fn ignores_success_assertions_before_real_failure() {
+        let out = analyze_failure_text("topology assertions passed: status=Healthy\nssh: Permission denied (publickey).\nERROR: Job failed: exit status 1", 2);
         assert!(out["first_meaningful_error"]
             .as_str()
             .unwrap()
