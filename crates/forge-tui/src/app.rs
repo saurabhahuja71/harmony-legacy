@@ -45,6 +45,57 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
+/// Tiny in-progress hint for a tool call (path/pattern), never a full JSON blob.
+fn short_tool_args_hint(name: &str, arguments: &str) -> String {
+    let keys: &[&str] = match name {
+        "read_file" | "write_file" | "edit_file" | "apply_patch" | "code_outline" => {
+            &["path", "file", "target_file"]
+        }
+        "grep" | "search" | "search_files" => &["pattern", "query"],
+        "list_dir" | "list_directory" => &["path", "target_directory", "dir"],
+        "shell" | "run_terminal_command" => &["command"],
+        "gitlab_investigate_failed_jobs" => &["url"],
+        _ => &["path", "pattern", "query", "command", "url"],
+    };
+    for key in keys {
+        if let Some(v) = json_string_field(arguments, key) {
+            return truncate_str(&v, 48);
+        }
+    }
+    String::new()
+}
+
+fn json_string_field(raw: &str, key: &str) -> Option<String> {
+    // Lightweight extractor: "key": "value" (handles basic escapes).
+    let needle = format!("\"{key}\"");
+    let rest = raw.get(raw.find(&needle)? + needle.len()..)?;
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.push(match next {
+                        'n' => '\n',
+                        't' => '\t',
+                        other => other,
+                    });
+                }
+            }
+            '"' => break,
+            other => out.push(other),
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn format_number(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + 2);
@@ -1532,67 +1583,38 @@ impl TuiApp {
 
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
+        // Top: shortcuts · Middle: transcript · Input · Bottom: live status
+        // (swapped from the old top-status / bottom-shortcuts layout).
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1),
-                Constraint::Min(5),
-                Constraint::Length(3),
-                Constraint::Length(1),
+                Constraint::Length(1), // shortcuts
+                Constraint::Min(5),    // output
+                Constraint::Length(3), // input
+                Constraint::Length(1), // status
             ])
             .split(area);
+        let shortcuts_area = chunks[0];
+        let middle = chunks[1];
+        let input_area = chunks[2];
+        let status_area = chunks[3];
 
         // Middle row: output transcript | todo side panel.
-        let side_w = ((chunks[1].width * self.todo_panel_pct) / 100).clamp(18, 44);
-        let (output_area, side_area) = if self.show_todo_panel && chunks[1].width > side_w + 24 {
+        let side_w = ((middle.width * self.todo_panel_pct) / 100).clamp(18, 44);
+        let (output_area, side_area) = if self.show_todo_panel && middle.width > side_w + 24 {
             let split = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Min(20), Constraint::Length(side_w)])
-                .split(chunks[1]);
+                .split(middle);
             (split[0], split[1])
         } else {
-            (chunks[1], Rect::default())
+            (middle, Rect::default())
         };
         self.side_area.set(side_area);
         self.last_output_area.set(output_area);
 
-        let status_style = if self.status == "idle" {
-            Style::default().fg(THEME.success)
-        } else {
-            Style::default()
-                .fg(THEME.warning)
-                .add_modifier(Modifier::BOLD)
-        };
-        let spinner = if self.streaming {
-            let frame_idx = (self.frame % SPINNER_FRAMES.len() as u64) as usize;
-            format!("{} ", SPINNER_FRAMES[frame_idx])
-        } else {
-            String::new()
-        };
-        let header = Paragraph::new(Line::from(vec![
-            Span::styled(
-                " Harmony ",
-                Style::default()
-                    .fg(THEME.text_accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" | "),
-            Span::styled(
-                format!("{} · {}", self.provider, self.model),
-                Style::default().fg(THEME.warning),
-            ),
-            Span::raw(" | "),
-            Span::styled(
-                format!(
-                    "session: {}",
-                    &self.session_id[..8.min(self.session_id.len())]
-                ),
-                Style::default().fg(THEME.text_muted),
-            ),
-            Span::raw(" | "),
-            Span::styled(format!("{spinner}{}", self.status), status_style),
-        ]));
-        frame.render_widget(header, chunks[0]);
+        let shortcuts = Paragraph::new(self.status_bar(shortcuts_area.width));
+        frame.render_widget(shortcuts, shortcuts_area);
 
         let scroll_y = self.output_scroll_y(output_area.width, output_area.height);
         let output = Paragraph::new(self.get_styled_output_lines())
@@ -1622,10 +1644,10 @@ impl TuiApp {
         }
 
         let (input_row, input_col) = self.get_input_cursor_row_col();
-        let input_inner_h = chunks[2].height.saturating_sub(2);
+        let input_inner_h = input_area.height.saturating_sub(2);
         let input_scroll_y = input_row.saturating_sub(input_inner_h.saturating_sub(1));
 
-        let input_inner_w = chunks[2].width.saturating_sub(2);
+        let input_inner_w = input_area.width.saturating_sub(2);
         let input_scroll_x = input_col.saturating_sub(input_inner_w.saturating_sub(1));
 
         let input_block = |title: &'static str| Block::default().borders(Borders::ALL).title(title);
@@ -1672,10 +1694,45 @@ impl TuiApp {
                 .block(input_block(" Input "))
                 .scroll((input_scroll_y, input_scroll_x))
         };
-        frame.render_widget(input, chunks[2]);
+        frame.render_widget(input, input_area);
 
-        let footer = Paragraph::new(self.status_bar(chunks[3].width));
-        frame.render_widget(footer, chunks[3]);
+        let status_style = if self.status == "idle" {
+            Style::default().fg(THEME.success)
+        } else {
+            Style::default()
+                .fg(THEME.warning)
+                .add_modifier(Modifier::BOLD)
+        };
+        let spinner = if self.streaming {
+            let frame_idx = (self.frame % SPINNER_FRAMES.len() as u64) as usize;
+            format!("{} ", SPINNER_FRAMES[frame_idx])
+        } else {
+            String::new()
+        };
+        let status = Paragraph::new(Line::from(vec![
+            Span::styled(
+                " Harmony ",
+                Style::default()
+                    .fg(THEME.text_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" | "),
+            Span::styled(
+                format!("{} · {}", self.provider, self.model),
+                Style::default().fg(THEME.warning),
+            ),
+            Span::raw(" | "),
+            Span::styled(
+                format!(
+                    "session: {}",
+                    &self.session_id[..8.min(self.session_id.len())]
+                ),
+                Style::default().fg(THEME.text_muted),
+            ),
+            Span::raw(" | "),
+            Span::styled(format!("{spinner}{}", self.status), status_style),
+        ]));
+        frame.render_widget(status, status_area);
 
         if self.show_help {
             self.render_help(frame, area);
@@ -1691,8 +1748,8 @@ impl TuiApp {
 
         // Place blinking terminal cursor at the scroll-adjusted cursor coordinate
         if self.pending_approval.is_none() && self.pending_options.is_none() {
-            let cursor_x = chunks[2].x + 1 + input_col.saturating_sub(input_scroll_x);
-            let cursor_y = chunks[2].y + 1 + input_row.saturating_sub(input_scroll_y);
+            let cursor_x = input_area.x + 1 + input_col.saturating_sub(input_scroll_x);
+            let cursor_y = input_area.y + 1 + input_row.saturating_sub(input_scroll_y);
             frame.set_cursor_position((cursor_x, cursor_y));
         }
     }
@@ -1954,7 +2011,8 @@ impl TuiApp {
         }
     }
 
-    /// Push the buffered thought stream into the transcript as a timed block.
+    /// Push the buffered thought stream into the transcript as a timed one-liner.
+    /// Full reasoning stays out of the default transcript to cut noise.
     fn end_thought_block(&mut self) {
         let duration = self
             .thinking_start
@@ -1970,16 +2028,8 @@ impl TuiApp {
             return;
         }
         self.ensure_newline();
-        let header = format!("💭 Thought: {duration}");
-        self.output_text.push_str(&header);
-        self.output_text.push('\n');
-        let body = truncate_str(thought.trim(), 1200);
-        for line in body.lines() {
-            self.output_text.push_str("  ");
-            self.output_text.push_str(line);
-            self.output_text.push('\n');
-        }
-        self.output_text.push('\n');
+        self.output_text
+            .push_str(&format!("💭 Thought: {duration}\n"));
         self.normalize_trailing_newlines();
         self.trim_output_if_needed();
     }
@@ -2093,11 +2143,12 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
         }
         AgentEvent::ToolCallStart { name, arguments } => {
             app.end_stream();
-            let args_short = truncate_str(&arguments, 80);
-            let header = if args_short.is_empty() {
+            // Keep the in-progress line tiny — full args stay out of the transcript.
+            let hint = short_tool_args_hint(&name, &arguments);
+            let header = if hint.is_empty() {
                 format!("… {name}")
             } else {
-                format!("… {name} · {args_short}")
+                format!("… {name} · {hint}")
             };
             app.ensure_newline();
             let header_start = app.output_text.len();
@@ -2438,7 +2489,27 @@ pub async fn run_tui(
                     },
                 )
                 .await;
-                if let Some(prompt) = queued_prompts.pop_front() {
+                // Drain one queued user prompt. Slash commands should not be
+                // here (they run immediately), but guard anyway.
+                while let Some(prompt) = queued_prompts.pop_front() {
+                    if prompt.starts_with('/') {
+                        match handle_slash_command(
+                            &prompt,
+                            &mut app,
+                            session,
+                            store,
+                            agent.clone(),
+                            ssh_manager.as_ref(),
+                            workspace.clone(),
+                            skill_loader.clone(),
+                        )
+                        .await?
+                        {
+                            CommandOutcome::Quit => should_quit = true,
+                            CommandOutcome::Continue => {}
+                        }
+                        continue;
+                    }
                     app.ensure_newline();
                     app.output_text.push_str("> ");
                     app.output_text.push_str(&prompt);
@@ -2452,6 +2523,7 @@ pub async fn run_tui(
                         &mut approval_resp_tx,
                         &mut options_resp_tx,
                     ));
+                    break;
                 }
                 // Resync ratatui's diff buffer if anything wrote to the tty mid-turn.
                 let _ = terminal.clear();
@@ -2967,18 +3039,11 @@ pub async fn run_tui(
                                     continue;
                                 }
 
-                                if in_flight.is_some() {
-                                    queued_prompts.push_back(input);
-                                    app.status = format!(
-                                        "queued command ({}) — waiting for current turn",
-                                        queued_prompts.len()
-                                    );
-                                    continue;
-                                }
-
                                 app.push_history(&input);
 
-                                if input.starts_with("/") {
+                                // Slash commands always run immediately — never queue
+                                // behind an in-flight agent turn (/model, /help, …).
+                                if input.starts_with('/') {
                                     match handle_slash_command(
                                         &input,
                                         &mut app,
@@ -2994,6 +3059,15 @@ pub async fn run_tui(
                                         CommandOutcome::Quit => should_quit = true,
                                         CommandOutcome::Continue => {}
                                     }
+                                    continue;
+                                }
+
+                                if in_flight.is_some() {
+                                    queued_prompts.push_back(input);
+                                    app.status = format!(
+                                        "queued ({}) — waiting for current turn",
+                                        queued_prompts.len()
+                                    );
                                     continue;
                                 }
 
@@ -3462,5 +3536,19 @@ mod tests {
         let joined: String = rendered.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(joined.contains("https://example.com/x"));
         assert!(joined.contains('•') || joined.contains("gitlab_investigate"));
+    }
+
+    #[test]
+    fn short_tool_args_hint_extracts_path_not_json_blob() {
+        let args = r#"{"path":"hack/test-e2e-focused-snapshot-scope.sh","offset":1}"#;
+        assert_eq!(
+            short_tool_args_hint("read_file", args),
+            "hack/test-e2e-focused-snapshot-scope.sh"
+        );
+        let grep = r#"{"pattern":"operator_setup_watch_namespace_csv","path":"."}"#;
+        assert_eq!(
+            short_tool_args_hint("grep", grep),
+            "operator_setup_watch_namespace_csv"
+        );
     }
 }
