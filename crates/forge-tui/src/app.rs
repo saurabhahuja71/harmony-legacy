@@ -11,8 +11,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-        Wrap,
+        Block, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Wrap,
     },
     Frame,
 };
@@ -1134,19 +1134,13 @@ impl TuiApp {
                 continue;
             }
             folded.push_str(&self.output_text[last..body_start]);
-            if card.detail.trim().is_empty() {
+            // Collapsed: header line alone (no "click to expand" clutter).
+            // Expanded: inject stored detail under the header.
+            if card.detail.trim().is_empty() || card.collapsed {
                 last = body_end;
                 continue;
             }
-            let injected = if card.collapsed {
-                if card.summary.is_empty() {
-                    "  ··· click header to expand".to_string()
-                } else {
-                    format!("  ··· {} · click header to expand", card.summary)
-                }
-            } else {
-                card.detail.trim_end().to_string()
-            };
+            let injected = card.detail.trim_end().to_string();
             let fs = folded.len();
             folded.push_str(&injected);
             folded.push('\n');
@@ -1739,85 +1733,111 @@ impl TuiApp {
         let shortcuts = Paragraph::new(self.status_bar(shortcuts_area.width));
         frame.render_widget(shortcuts, shortcuts_area);
 
-        let scroll_y = self.output_scroll_y(output_area.width, output_area.height);
-        let output = Paragraph::new(self.get_styled_output_lines())
-            .block(Block::default().borders(Borders::ALL).title(" Output "))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_y, 0));
-        frame.render_widget(output, output_area);
-
-        let inner_width = output_area.width.saturating_sub(2);
-        let inner_height = output_area.height.saturating_sub(2);
-        let total_lines = self
-            .wrapped_line_count(inner_width as usize)
-            .min(u16::MAX as usize) as u16;
-        let max_scroll = total_lines.saturating_sub(inner_height);
-        if max_scroll > 0 {
-            let mut scrollbar_state = ScrollbarState::new(max_scroll as usize)
-                .position(scroll_y.min(max_scroll) as usize);
-            let scrollbar = Scrollbar::default()
-                .orientation(ScrollbarOrientation::VerticalRight)
-                .thumb_style(Style::default().fg(THEME.text_accent))
-                .track_style(Style::default().fg(THEME.surface_alt));
-            frame.render_stateful_widget(scrollbar, output_area, &mut scrollbar_state);
-        }
-
-        if side_area.width > 0 {
-            self.render_todo_panel(frame, side_area);
-        }
-
+        let options_open = self.pending_options.is_some();
         let (input_row, input_col) = self.get_input_cursor_row_col();
         let input_inner_h = input_area.height.saturating_sub(2);
         let input_scroll_y = input_row.saturating_sub(input_inner_h.saturating_sub(1));
-
         let input_inner_w = input_area.width.saturating_sub(2);
         let input_scroll_x = input_col.saturating_sub(input_inner_w.saturating_sub(1));
 
-        let input_block = |title: &'static str| Block::default().borders(Borders::ALL).title(title);
-        let input = if let Some(pa) = &self.pending_approval {
-            let is_plan = self.permission_mode == "plan";
-            let title = if is_plan {
-                " Plan — approve proposal? "
-            } else {
-                " Approval Required "
-            };
-            let verb = if is_plan { "Propose" } else { "Allow" };
-            let hint = if is_plan {
-                "  [y execute · n/Esc skip]"
-            } else {
-                "  [y allow · n/Esc deny]"
-            };
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!("⚠ {verb} "),
-                    Style::default()
-                        .fg(THEME.warning)
-                        .add_modifier(Modifier::BOLD),
+        if options_open {
+            // Modal owns the middle + input bands: clear them so transcript
+            // glyphs cannot bleed through the picker.
+            frame.render_widget(Clear, middle);
+            frame.render_widget(
+                Block::default().style(Style::default().bg(THEME.overlay).fg(THEME.text_muted)),
+                middle,
+            );
+            frame.render_widget(Clear, input_area);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![Span::styled(
+                    "Choose an option — ↑/↓ move · 1–9 select · Enter confirm · Esc dismiss",
+                    Style::default().fg(THEME.warning).add_modifier(Modifier::BOLD),
+                )]))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Waiting for choice ")
+                        .border_style(Style::default().fg(THEME.text_accent))
+                        .style(Style::default().bg(THEME.modal_bg)),
                 ),
-                Span::styled(
-                    format!("{}({})", pa.tool_name, pa.arguments),
-                    Style::default().fg(THEME.text),
-                ),
-                Span::styled(hint, Style::default().fg(THEME.text_muted)),
-            ]))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(title)
-                    .border_style(Style::default().fg(THEME.warning)),
-            )
-        } else if self.input.is_empty() {
-            Paragraph::new(Line::from(vec![Span::styled(
-                "Type a message… (Enter send · Shift+Enter newline · ↑/↓ history)",
-                Style::default().fg(THEME.text_muted),
-            )]))
-            .block(input_block(" Input "))
+                input_area,
+            );
         } else {
-            Paragraph::new(self.get_styled_input_lines())
+            let scroll_y = self.output_scroll_y(output_area.width, output_area.height);
+            let output = Paragraph::new(self.get_styled_output_lines())
+                .block(Block::default().borders(Borders::ALL).title(" Output "))
+                .wrap(Wrap { trim: false })
+                .scroll((scroll_y, 0));
+            frame.render_widget(output, output_area);
+
+            let inner_width = output_area.width.saturating_sub(2);
+            let inner_height = output_area.height.saturating_sub(2);
+            let total_lines = self
+                .wrapped_line_count(inner_width as usize)
+                .min(u16::MAX as usize) as u16;
+            let max_scroll = total_lines.saturating_sub(inner_height);
+            if max_scroll > 0 {
+                let mut scrollbar_state = ScrollbarState::new(max_scroll as usize)
+                    .position(scroll_y.min(max_scroll) as usize);
+                let scrollbar = Scrollbar::default()
+                    .orientation(ScrollbarOrientation::VerticalRight)
+                    .thumb_style(Style::default().fg(THEME.text_accent))
+                    .track_style(Style::default().fg(THEME.surface_alt));
+                frame.render_stateful_widget(scrollbar, output_area, &mut scrollbar_state);
+            }
+
+            if side_area.width > 0 {
+                self.render_todo_panel(frame, side_area);
+            }
+
+            let input_block =
+                |title: &'static str| Block::default().borders(Borders::ALL).title(title);
+            let input = if let Some(pa) = &self.pending_approval {
+                let is_plan = self.permission_mode == "plan";
+                let title = if is_plan {
+                    " Plan — approve proposal? "
+                } else {
+                    " Approval Required "
+                };
+                let verb = if is_plan { "Propose" } else { "Allow" };
+                let hint = if is_plan {
+                    "  [y execute · n/Esc skip]"
+                } else {
+                    "  [y allow · n/Esc deny]"
+                };
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!("⚠ {verb} "),
+                        Style::default()
+                            .fg(THEME.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}({})", pa.tool_name, pa.arguments),
+                        Style::default().fg(THEME.text),
+                    ),
+                    Span::styled(hint, Style::default().fg(THEME.text_muted)),
+                ]))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(title)
+                        .border_style(Style::default().fg(THEME.warning)),
+                )
+            } else if self.input.is_empty() {
+                Paragraph::new(Line::from(vec![Span::styled(
+                    "Type a message… (Enter send · Shift+Enter newline · ↑/↓ history)",
+                    Style::default().fg(THEME.text_muted),
+                )]))
                 .block(input_block(" Input "))
-                .scroll((input_scroll_y, input_scroll_x))
-        };
-        frame.render_widget(input, input_area);
+            } else {
+                Paragraph::new(self.get_styled_input_lines())
+                    .block(input_block(" Input "))
+                    .scroll((input_scroll_y, input_scroll_x))
+            };
+            frame.render_widget(input, input_area);
+        }
 
         let status_style = if self.status == "idle" {
             Style::default().fg(THEME.success)
@@ -1924,70 +1944,97 @@ impl TuiApp {
         let Some(o) = &self.pending_options else {
             return;
         };
+        // Chrome: title border + footer hint + list rows (options + custom).
         let row_count = o.options.len() + 1;
-        let w = 72.min(area.width.saturating_sub(4));
-        let h = (row_count as u16 + 5).min(area.height.saturating_sub(4));
-        let inner = centered_rect_px(w, h, area);
-        self.options_area.set(inner);
+        let (modal, list_area) = options_modal_rects(area, row_count);
+        if modal.width < 20 || modal.height < 5 {
+            return;
+        }
+        frame.render_widget(Clear, modal);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" {} ", truncate_str(&o.prompt, (modal.width as usize).saturating_sub(4).max(8))))
+            .title_bottom(Line::from(vec![Span::styled(
+                " ↑/↓ · 1–9 · Enter · Esc · type for custom ",
+                Style::default().fg(THEME.text_muted),
+            )]))
+            .border_style(
+                Style::default()
+                    .fg(THEME.text_accent)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .style(Style::default().bg(THEME.modal_bg).fg(THEME.text));
+        let inner = block.inner(modal);
+        frame.render_widget(block, modal);
 
+        // List lives in the inner area minus one footer row already in title_bottom;
+        // use full inner for options; store for mouse hit-testing.
+        let list_rect = if list_area.width > 0 {
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: inner.height.min(list_area.height.max(row_count as u16)),
+            }
+        } else {
+            inner
+        };
+        self.options_area.set(list_rect);
+
+        let max_label = list_rect.width.saturating_sub(6) as usize;
         let mut items: Vec<ListItem> = Vec::new();
         for (i, opt) in o.options.iter().enumerate() {
             let selected = i == o.selected;
-            let marker = if selected { "> " } else { "  " };
+            let marker = if selected { "▸ " } else { "  " };
+            let label = truncate_str(opt, max_label);
+            let row_style = if selected {
+                Style::default()
+                    .fg(THEME.on_accent)
+                    .bg(THEME.text_accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(THEME.text).bg(THEME.modal_bg)
+            };
             items.push(ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("{marker}{}. ", i + 1),
-                    Style::default().fg(if selected {
-                        THEME.on_accent
-                    } else {
-                        THEME.text_muted
-                    }),
-                ),
-                Span::styled(
-                    opt.clone(),
-                    if selected {
-                        Style::default().fg(THEME.on_accent).bg(THEME.text_accent)
-                    } else {
-                        Style::default().fg(THEME.text)
-                    },
-                ),
+                Span::styled(format!("{marker}{}. ", i + 1), row_style),
+                Span::styled(label, row_style),
             ])));
         }
         let custom_selected = o.selected >= o.options.len();
-        let custom_display = if custom_selected {
-            o.custom.clone()
+        let custom_display = if o.custom.is_empty() {
+            if custom_selected {
+                "▌".into()
+            } else {
+                "(type to answer)".into()
+            }
+        } else if custom_selected {
+            format!("{}▌", o.custom)
         } else {
-            "(click to type)".into()
+            o.custom.clone()
+        };
+        let custom_style = if custom_selected {
+            Style::default()
+                .fg(THEME.on_accent)
+                .bg(THEME.text_accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(THEME.text_muted).bg(THEME.modal_bg)
         };
         items.push(ListItem::new(Line::from(vec![
             Span::styled(
                 format!(
                     "{}Type your own answer: ",
-                    if custom_selected { "> " } else { "  " }
+                    if custom_selected { "▸ " } else { "  " }
                 ),
-                Style::default().fg(if custom_selected {
-                    THEME.on_accent
-                } else {
-                    THEME.text_muted
-                }),
+                custom_style,
             ),
-            Span::styled(
-                custom_display,
-                if custom_selected {
-                    Style::default().fg(THEME.on_accent).bg(THEME.text_accent)
-                } else {
-                    Style::default().fg(THEME.text_accent)
-                },
-            ),
+            Span::styled(truncate_str(&custom_display, max_label.saturating_sub(22)), custom_style),
         ])));
 
-        let list = List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {} ", truncate_str(&o.prompt, 60)))
-                .border_style(Style::default().fg(THEME.text_accent)),
+        frame.render_widget(
+            List::new(items).style(Style::default().bg(THEME.modal_bg)),
+            list_rect,
         );
-        frame.render_widget(list, inner);
     }
 
     fn status_bar(&self, width: u16) -> Line<'static> {
@@ -1998,7 +2045,7 @@ impl TuiApp {
                 " y = allow · n/Esc = deny "
             }
         } else if self.pending_options.is_some() {
-            " ↑/↓ choose · Enter pick · Esc dismiss "
+            " ↑/↓ · 1–9 select · Enter confirm · Esc dismiss · type custom "
         } else if self.todo_focus {
             " ↑/↓ move · Space toggle · d delete · [ ] resize · Tab/Esc back to input "
         } else if self.streaming {
@@ -2162,6 +2209,26 @@ fn centered_rect_px(width: u16, height: u16, r: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
+/// Outer modal rect and preferred list height for the options picker.
+/// `row_count` is options + the custom-answer row.
+fn options_modal_rects(area: Rect, row_count: usize) -> (Rect, Rect) {
+    let w = 72u16.min(area.width.saturating_sub(4)).max(24.min(area.width));
+    // borders(2) + title + bottom title + list rows
+    let chrome: u16 = 4;
+    let h = ((row_count as u16).saturating_add(chrome))
+        .min(area.height.saturating_sub(2))
+        .max(chrome.saturating_add(1).min(area.height));
+    let modal = centered_rect_px(w, h, area);
+    let list_h = h.saturating_sub(chrome).max(1);
+    let list = Rect {
+        x: modal.x.saturating_add(1),
+        y: modal.y.saturating_add(1),
+        width: modal.width.saturating_sub(2),
+        height: list_h.min(modal.height.saturating_sub(2)),
+    };
+    (modal, list)
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -2289,11 +2356,18 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
             app.end_stream();
             if let Some(card_idx) = app.pending_tool_cards.pop_front() {
                 let summary = summarize_tool_output(&name, &output, is_error);
-                let detail = format_tool_detail(&output);
+                let mut detail = format_tool_detail(&output);
                 let detail_lines = detail.lines().filter(|l| !l.trim().is_empty()).count();
+                // Near-empty / one-liner detail is not worth an expander.
+                let expandable = detail_lines > 1
+                    || (detail_lines == 1
+                        && detail.trim().chars().count() > summary.chars().count().saturating_add(8));
+                if !expandable {
+                    detail.clear();
+                }
                 let mark = if is_error { "✖" } else { "✔" };
-                // Keep detail off the transcript by default; click header to expand.
-                let collapse = detail_lines > 0;
+                // One-line header; detail only appears when the user expands.
+                let collapse = expandable;
                 let new_header = if collapse {
                     format!("▸ {mark} {name} · {summary}")
                 } else {
@@ -2378,6 +2452,11 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
         }
         AgentEvent::OptionsRequest { prompt, options } => {
             app.end_stream();
+            app.ensure_newline();
+            app.push_output(
+                &format!("? {}", truncate_str(&prompt, 120)),
+                Style::default().fg(THEME.text_accent),
+            );
             app.pending_options = Some(OptionsState {
                 prompt,
                 options,
@@ -2753,7 +2832,8 @@ pub async fn run_tui(
                             if app.mouse_enabled {
                                 match mouse_event.kind {
                                     crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                                        // Options picker: click an option row to select it.
+                                        // Options modal: click a list row to select it.
+                                        // Ignore transcript clicks while the modal is open.
                                         if app.pending_options.is_some() {
                                             let oarea = app.options_area.get();
                                             let row_count = app
@@ -2764,17 +2844,17 @@ pub async fn run_tui(
                                             if oarea.width > 0
                                                 && mouse_event.column >= oarea.x
                                                 && mouse_event.column < oarea.x + oarea.width
-                                                && mouse_event.row > oarea.y
-                                                && mouse_event.row < oarea.y + 1 + row_count as u16
+                                                && mouse_event.row >= oarea.y
+                                                && mouse_event.row < oarea.y + row_count as u16
                                             {
-                                                let idx = (mouse_event.row - (oarea.y + 1)) as usize;
+                                                let idx = (mouse_event.row - oarea.y) as usize;
                                                 if let Some(o) = app.pending_options.as_mut() {
                                                     if idx <= o.options.len() {
                                                         o.selected = idx;
                                                     }
                                                 }
-                                                continue;
                                             }
+                                            continue;
                                         }
                                         // Todo side panel: click a row toggles it.
                                         if app.show_todo_panel && !app.todos.is_empty() {
@@ -2853,12 +2933,16 @@ pub async fn run_tui(
                                         }
                                     }
                                     crossterm::event::MouseEventKind::ScrollUp => {
-                                        if app.output_contains(mouse_event.column, mouse_event.row) {
+                                        if app.pending_options.is_none()
+                                            && app.output_contains(mouse_event.column, mouse_event.row)
+                                        {
                                             app.scroll_output_by(-3);
                                         }
                                     }
                                     crossterm::event::MouseEventKind::ScrollDown => {
-                                        if app.output_contains(mouse_event.column, mouse_event.row) {
+                                        if app.pending_options.is_none()
+                                            && app.output_contains(mouse_event.column, mouse_event.row)
+                                        {
                                             app.scroll_output_by(3);
                                         }
                                     }
@@ -2987,9 +3071,9 @@ pub async fn run_tui(
                             continue;
                         }
 
-                        // While an options prompt is pending, the picker overlay
-                        // owns the keyboard: ↑/↓ select, Enter confirms, typing a
-                        // printable char switches to a custom answer, Esc dismisses.
+                        // While an options prompt is pending, the modal owns the
+                        // keyboard: ↑/↓ / 1–9 select, Enter confirms, typing edits
+                        // a custom answer, Esc dismisses.
                         if app.pending_options.is_some() {
                             match key.code {
                                 KeyCode::Up => {
@@ -3017,10 +3101,23 @@ pub async fn run_tui(
                                     }
                                 }
                                 KeyCode::Enter => {
-                                    let answer = app.pending_options.as_ref().map(|o| o.text());
-                                    if let Some(o) = app.pending_options.take() {
+                                    let answer = app
+                                        .pending_options
+                                        .as_ref()
+                                        .map(|o| o.text())
+                                        .unwrap_or_default();
+                                    if answer.trim().is_empty() {
+                                        // Custom row with empty text — stay open.
+                                        if let Some(o) = app.pending_options.as_mut() {
+                                            o.selected = o.options.len();
+                                        }
+                                    } else if let Some(_o) = app.pending_options.take() {
+                                        app.push_output(
+                                            &format!("→ {answer}"),
+                                            Style::default().fg(THEME.text_accent),
+                                        );
                                         if let Some(tx) = &options_resp_tx {
-                                            let _ = tx.send(answer.unwrap_or(o.text()));
+                                            let _ = tx.send(answer);
                                         }
                                         app.status = "thinking...".into();
                                     }
@@ -3028,12 +3125,28 @@ pub async fn run_tui(
                                 KeyCode::Esc => {
                                     app.pending_options = None;
                                     options_resp_tx = None;
+                                    app.push_output(
+                                        "→ (dismissed)",
+                                        Style::default().fg(THEME.text_muted),
+                                    );
                                     app.status = "thinking...".into();
                                 }
                                 KeyCode::Backspace => {
                                     if let Some(o) = app.pending_options.as_mut() {
                                         o.custom.pop();
                                         o.selected = o.options.len();
+                                    }
+                                }
+                                KeyCode::Char(c) if c.is_ascii_digit() => {
+                                    if let Some(o) = app.pending_options.as_mut() {
+                                        let n = c.to_digit(10).unwrap_or(0) as usize;
+                                        if n >= 1 && n <= o.options.len() {
+                                            o.selected = n - 1;
+                                        } else {
+                                            // Digits beyond option count edit custom.
+                                            o.custom.push(c);
+                                            o.selected = o.options.len();
+                                        }
                                     }
                                 }
                                 KeyCode::Char(c) => {
@@ -3929,6 +4042,60 @@ mod tests {
             .filter(|l| l.contains('✔') || l.contains('✖'))
             .count();
         assert!(tool_lines <= TOOL_STATUS_VISIBLE_MAX);
+    }
+
+    #[test]
+    fn fold_collapsed_does_not_inject_expand_hint() {
+        let session = Session::new(std::path::PathBuf::from("/tmp"), "xai.grok-4.7".into());
+        let mut app = TuiApp::new(&session, vec!["xai.grok-4.7".into()]);
+        app.output_text.clear();
+        let header = "▸ ✔ grep · 4 matches";
+        app.output_text.push_str(header);
+        app.output_text.push('\n');
+        let body_start = app.output_text.len();
+        app.output_text.push_str("assistant text\n");
+        app.tool_cards.push(ToolCard {
+            header_start: 0,
+            header_end: header.len(),
+            body_start,
+            body_end: body_start,
+            summary: "4 matches".into(),
+            detail: "  a.rs:1:foo\n  b.rs:2:bar\n".into(),
+            collapsed: true,
+            is_error: false,
+            completed: true,
+            hidden: false,
+        });
+        let (folded, _) = app.fold();
+        assert!(folded.contains("▸ ✔ grep · 4 matches"));
+        assert!(folded.contains("assistant text"));
+        assert!(
+            !folded.contains("click header"),
+            "collapsed cards must not inject expand hints: {folded}"
+        );
+        assert!(
+            !folded.contains("a.rs:1:foo"),
+            "collapsed detail must stay off the transcript"
+        );
+    }
+
+    #[test]
+    fn options_modal_rect_fits_in_frame() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 40,
+        };
+        let (modal, list) = options_modal_rects(area, 4);
+        assert!(modal.width >= 24);
+        assert!(modal.height >= 5);
+        assert!(modal.x + modal.width <= area.width);
+        assert!(modal.y + modal.height <= area.height);
+        assert!(list.width > 0);
+        assert!(list.height >= 1);
+        assert!(list.x >= modal.x);
+        assert!(list.y >= modal.y);
     }
 
     #[test]

@@ -226,12 +226,23 @@ fn summarize_credential(output: &str) -> String {
 }
 
 fn summarize_lines(name: &str, output: &str) -> String {
+    let trimmed = output.trim();
+    if name == "git_status" {
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || lower.contains("nothing to commit")
+            || lower.contains("working tree clean")
+            || lower == "clean"
+        {
+            return "clean".into();
+        }
+    }
     let n = output
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .count();
-    format!("{name}: {n} line{}", if n == 1 { "" } else { "s" })
+    format!("{n} line{}", if n == 1 { "" } else { "s" })
 }
 
 fn summarize_gitlab(output: &str) -> String {
