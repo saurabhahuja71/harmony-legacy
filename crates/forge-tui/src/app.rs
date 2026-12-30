@@ -1111,6 +1111,10 @@ impl TuiApp {
     /// Build the displayed transcript. Collapsed tool detail stays off
     /// `output_text` and is shown as a one-line placeholder; expanded cards
     /// inject their stored detail under the header.
+    ///
+    /// Every injected block (placeholder or expanded detail) is recorded as a
+    /// `FoldRegion` so folded→original mapping stays valid. Skipping that
+    /// region caused panics at `output_text[os..oe]` after expand.
     fn fold(&self) -> (String, Vec<FoldRegion>) {
         let mut folded = String::with_capacity(self.output_text.len());
         let mut regions = Vec::new();
@@ -1121,7 +1125,7 @@ impl TuiApp {
             }
             let body_start = char_boundary_at_or_before(&self.output_text, card.body_start);
             let body_end = char_boundary_at_or_before(&self.output_text, card.body_end);
-            if body_start < last || body_end < body_start {
+            if body_start < last || body_end < body_start || body_start > self.output_text.len() {
                 continue;
             }
             folded.push_str(&self.output_text[last..body_start]);
@@ -1129,24 +1133,26 @@ impl TuiApp {
                 last = body_end;
                 continue;
             }
-            let fs = folded.len();
-            if card.collapsed {
-                let placeholder = if card.summary.is_empty() {
+            let injected = if card.collapsed {
+                if card.summary.is_empty() {
                     "  ··· click header to expand".to_string()
                 } else {
                     format!("  ··· {} · click header to expand", card.summary)
-                };
-                folded.push_str(&placeholder);
-                regions.push(FoldRegion {
-                    folded_start: fs,
-                    folded_end: fs + placeholder.len(),
-                    orig_start: body_start,
-                    orig_end: body_end,
-                });
+                }
             } else {
-                folded.push_str(card.detail.trim_end());
-            }
+                card.detail.trim_end().to_string()
+            };
+            let fs = folded.len();
+            folded.push_str(&injected);
             folded.push('\n');
+            regions.push(FoldRegion {
+                folded_start: fs,
+                folded_end: folded.len(),
+                // Detail lives on the card, not in output_text; keep an empty
+                // original span so later text maps correctly.
+                orig_start: body_start,
+                orig_end: body_end,
+            });
             last = body_end;
         }
         if last < self.output_text.len() {
@@ -1163,12 +1169,14 @@ impl TuiApp {
                 break;
             }
             if fidx < r.folded_end {
-                return r.orig_start + (fidx - r.folded_start);
+                // Injected placeholder/detail has no 1:1 bytes in output_text.
+                return r.orig_start.min(self.output_text.len());
             }
             delta += (r.orig_end as isize - r.orig_start as isize)
                 - (r.folded_end as isize - r.folded_start as isize);
         }
-        (fidx as isize + delta).max(0) as usize
+        let mapped = (fidx as isize + delta).max(0) as usize;
+        mapped.min(self.output_text.len())
     }
 
     /// If `fidx` lies inside a collapsed body's placeholder, returns the original
@@ -1310,9 +1318,20 @@ impl TuiApp {
                 continue;
             }
 
-            let os = self.map_folded_to_orig(&regions, fls);
-            let oe = self.map_folded_to_orig(&regions, fle);
-            let orig_line = &self.output_text[os..oe];
+            let mut os = self.map_folded_to_orig(&regions, fls);
+            let mut oe = self.map_folded_to_orig(&regions, fle);
+            os = char_boundary_at_or_before(&self.output_text, os.min(self.output_text.len()));
+            oe = char_boundary_at_or_before(&self.output_text, oe.min(self.output_text.len()));
+            if os > oe {
+                std::mem::swap(&mut os, &mut oe);
+            }
+            // Prefer the folded line text when mapping is empty/ambiguous so a
+            // bad fold region cannot panic the UI thread.
+            let orig_line = if os < oe {
+                &self.output_text[os..oe]
+            } else {
+                line_str
+            };
 
             let trimmed = orig_line.trim();
             if trimmed.starts_with("```") {
@@ -3683,5 +3702,33 @@ mod tests {
             short_tool_args_hint("grep", grep),
             "operator_setup_watch_namespace_csv"
         );
+    }
+
+    #[test]
+    fn fold_expanded_tool_detail_does_not_panic_on_render() {
+        let session = Session::new(std::path::PathBuf::from("/tmp"), "xai.grok-4.7".into());
+        let mut app = TuiApp::new(&session, vec!["xai.grok-4.7".into()]);
+        let header = "▸ ✔ read_file · 3 lines";
+        app.output_text.push_str(header);
+        app.output_text.push('\n');
+        let body_start = app.output_text.len();
+        app.output_text.push_str("assistant follow-up\n");
+        app.tool_cards.push(ToolCard {
+            header_start: 0,
+            header_end: header.len(),
+            body_start,
+            body_end: body_start,
+            summary: "3 lines".into(),
+            detail: "  1|alpha\n  2|beta\n  3|gamma\n".into(),
+            collapsed: false, // expanded injects detail into folded view
+            is_error: false,
+            completed: true,
+        });
+        // Must not panic at output_text[os..oe].
+        let lines = app.get_styled_output_lines();
+        assert!(lines.len() >= 2);
+        app.tool_cards[0].collapsed = true;
+        let folded_lines = app.get_styled_output_lines();
+        assert!(folded_lines.len() >= 2);
     }
 }
