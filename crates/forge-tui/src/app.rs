@@ -1,6 +1,6 @@
 use crate::theme::THEME;
 use crate::tool_display::{
-    format_tool_detail, humanize_provider_error, summarize_tool_output,
+    format_tool_detail, humanize_provider_error, summarize_tool_output, TOOL_STATUS_VISIBLE_MAX,
 };
 use anyhow::Result;
 use forge_core::{
@@ -52,8 +52,9 @@ fn short_tool_args_hint(name: &str, arguments: &str) -> String {
         }
         "grep" | "search" | "search_files" => &["pattern", "query"],
         "list_dir" | "list_directory" => &["path", "target_directory", "dir"],
-        "shell" | "run_terminal_command" => &["command"],
+        "shell" | "run_terminal_command" | "run_tests" => &["command"],
         "gitlab_investigate_failed_jobs" => &["url"],
+        "credential_status" => &["variable_names"],
         _ => &["path", "pattern", "query", "command", "url"],
     };
     for key in keys {
@@ -770,6 +771,8 @@ pub enum ClickType {
 /// A tool call rendered as a card in the transcript. Detail is stored on the
 /// card (not dumped into `output_text`) so the default view stays one line.
 /// The header glyph shows ▾ expanded / ▸ collapsed.
+/// Older cards are erased (`hidden`) so at most `TOOL_STATUS_VISIBLE_MAX`
+/// tool-status lines stay visible (overwrite-same).
 #[derive(Debug, Clone)]
 struct ToolCard {
     /// Byte offset of the header glyph in `output_text`.
@@ -787,6 +790,8 @@ struct ToolCard {
     collapsed: bool,
     is_error: bool,
     completed: bool,
+    /// Erased from the transcript to keep the tool-status window small.
+    hidden: bool,
 }
 
 /// Folded view region: a collapsed body replaced by a placeholder line.
@@ -1120,7 +1125,7 @@ impl TuiApp {
         let mut regions = Vec::new();
         let mut last = 0usize;
         for card in self.tool_cards.iter() {
-            if !card.completed {
+            if !card.completed || card.hidden {
                 continue;
             }
             let body_start = char_boundary_at_or_before(&self.output_text, card.body_start);
@@ -1198,6 +1203,7 @@ impl TuiApp {
     fn toggle_tool_card_at(&mut self, char_idx: usize) -> bool {
         let target = self.tool_cards.iter().position(|c| {
             c.completed
+                && !c.hidden
                 && !c.detail.trim().is_empty()
                 && char_idx >= c.header_start
                 && char_idx < c.header_end
@@ -1217,6 +1223,73 @@ impl TuiApp {
             }
         } else {
             false
+        }
+    }
+
+    /// Erase one tool-status header line from the transcript (overwrite-same).
+    fn erase_tool_card_line(&mut self, card_idx: usize) {
+        let (hs, he) = {
+            let card = &self.tool_cards[card_idx];
+            if card.hidden {
+                return;
+            }
+            (
+                char_boundary_at_or_before(&self.output_text, card.header_start),
+                char_boundary_at_or_before(&self.output_text, card.header_end),
+            )
+        };
+        let mut end = he;
+        if end < self.output_text.len() && self.output_text.as_bytes().get(end) == Some(&b'\n') {
+            end += 1;
+        }
+        if hs < end && end <= self.output_text.len() {
+            let removed = (end - hs) as isize;
+            self.output_text.replace_range(hs..end, "");
+            for later in self.tool_cards.iter_mut().skip(card_idx + 1) {
+                later.header_start = (later.header_start as isize - removed).max(0) as usize;
+                later.header_end = (later.header_end as isize - removed).max(0) as usize;
+                later.body_start = (later.body_start as isize - removed).max(0) as usize;
+                later.body_end = (later.body_end as isize - removed).max(0) as usize;
+            }
+        }
+        let card = &mut self.tool_cards[card_idx];
+        card.hidden = true;
+        card.header_start = hs.min(self.output_text.len());
+        card.header_end = card.header_start;
+        card.body_start = card.header_start;
+        card.body_end = card.header_start;
+        card.collapsed = true;
+        card.detail.clear();
+    }
+
+    /// Keep at most `TOOL_STATUS_VISIBLE_MAX` tool-status lines. Prefer erasing
+    /// older successful cards first so failures stay visible longer.
+    fn prune_tool_status_window(&mut self) {
+        loop {
+            let visible: Vec<usize> = self
+                .tool_cards
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.hidden)
+                .map(|(i, _)| i)
+                .collect();
+            if visible.len() <= TOOL_STATUS_VISIBLE_MAX {
+                break;
+            }
+            let victim = visible
+                .iter()
+                .copied()
+                .find(|&i| {
+                    let c = &self.tool_cards[i];
+                    c.completed && !c.is_error
+                })
+                .or_else(|| {
+                    visible.iter().copied().find(|&i| self.tool_cards[i].completed)
+                });
+            let Some(idx) = victim else {
+                break;
+            };
+            self.erase_tool_card_line(idx);
         }
     }
 
@@ -2202,8 +2275,10 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                 collapsed: false,
                 is_error: false,
                 completed: false,
+                hidden: false,
             });
             app.pending_tool_cards.push_back(card_idx);
+            app.prune_tool_status_window();
             app.status = format!("running {name}…");
         }
         AgentEvent::ToolCallEnd {
@@ -2225,14 +2300,15 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                     format!("{mark} {name} · {summary}")
                 };
 
-                let (hs, he) = {
+                let (hs, he, already_hidden) = {
                     let card = &app.tool_cards[card_idx];
                     (
                         char_boundary_at_or_before(&app.output_text, card.header_start),
                         char_boundary_at_or_before(&app.output_text, card.header_end),
+                        card.hidden,
                     )
                 };
-                if hs < he && he <= app.output_text.len() {
+                if !already_hidden && hs < he && he <= app.output_text.len() {
                     let delta = new_header.len() as isize - (he - hs) as isize;
                     app.output_text.replace_range(hs..he, &new_header);
                     {
@@ -2253,7 +2329,17 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                         later.body_start = (later.body_start as isize + delta).max(0) as usize;
                         later.body_end = (later.body_end as isize + delta).max(0) as usize;
                     }
+                } else {
+                    // Card was pruned while in-flight; keep summary off-transcript.
+                    let card = &mut app.tool_cards[card_idx];
+                    card.summary = summary;
+                    card.detail = detail;
+                    card.is_error = is_error;
+                    card.collapsed = true;
+                    card.completed = true;
+                    card.hidden = true;
                 }
+                app.prune_tool_status_window();
             }
             app.status = if is_error {
                 format!("{name} failed")
@@ -3792,6 +3878,7 @@ mod tests {
             collapsed: false, // expanded injects detail into folded view
             is_error: false,
             completed: true,
+            hidden: false,
         });
         // Must not panic at output_text[os..oe].
         let lines = app.get_styled_output_lines();
@@ -3799,5 +3886,85 @@ mod tests {
         app.tool_cards[0].collapsed = true;
         let folded_lines = app.get_styled_output_lines();
         assert!(folded_lines.len() >= 2);
+    }
+
+    #[test]
+    fn prune_tool_status_window_keeps_only_last_few_lines() {
+        let session = Session::new(std::path::PathBuf::from("/tmp"), "xai.grok-4.7".into());
+        let mut app = TuiApp::new(&session, vec!["xai.grok-4.7".into()]);
+        app.output_text.clear();
+        for i in 0..5 {
+            let header = format!("✔ shell · exit 0 · {i}");
+            let hs = app.output_text.len();
+            app.output_text.push_str(&header);
+            app.output_text.push('\n');
+            let he = hs + header.len();
+            app.tool_cards.push(ToolCard {
+                header_start: hs,
+                header_end: he,
+                body_start: he + 1,
+                body_end: he + 1,
+                summary: format!("exit 0 · {i}"),
+                detail: String::new(),
+                collapsed: true,
+                is_error: false,
+                completed: true,
+                hidden: false,
+            });
+        }
+        app.prune_tool_status_window();
+        let visible = app.tool_cards.iter().filter(|c| !c.hidden).count();
+        assert_eq!(visible, TOOL_STATUS_VISIBLE_MAX);
+        // Oldest successes erased; last three headers remain.
+        assert!(app.tool_cards[0].hidden);
+        assert!(app.tool_cards[1].hidden);
+        assert!(!app.tool_cards[2].hidden);
+        assert!(!app.tool_cards[3].hidden);
+        assert!(!app.tool_cards[4].hidden);
+        assert!(!app.output_text.contains("exit 0 · 0"));
+        assert!(app.output_text.contains("exit 0 · 4"));
+        let tool_lines = app
+            .output_text
+            .lines()
+            .filter(|l| l.contains('✔') || l.contains('✖'))
+            .count();
+        assert!(tool_lines <= TOOL_STATUS_VISIBLE_MAX);
+    }
+
+    #[test]
+    fn prune_prefers_keeping_error_cards() {
+        let session = Session::new(std::path::PathBuf::from("/tmp"), "xai.grok-4.7".into());
+        let mut app = TuiApp::new(&session, vec!["xai.grok-4.7".into()]);
+        app.output_text.clear();
+        let specs = [
+            ("✖ shell · exit 128", true),
+            ("✔ shell · exit 0 · a", false),
+            ("✔ shell · exit 0 · b", false),
+            ("✔ shell · exit 0 · c", false),
+            ("✔ shell · exit 0 · d", false),
+        ];
+        for (header, is_error) in specs {
+            let hs = app.output_text.len();
+            app.output_text.push_str(header);
+            app.output_text.push('\n');
+            let he = hs + header.len();
+            app.tool_cards.push(ToolCard {
+                header_start: hs,
+                header_end: he,
+                body_start: he + 1,
+                body_end: he + 1,
+                summary: header.into(),
+                detail: String::new(),
+                collapsed: true,
+                is_error,
+                completed: true,
+                hidden: false,
+            });
+        }
+        app.prune_tool_status_window();
+        assert!(!app.tool_cards[0].hidden, "error card should stay");
+        assert!(app.output_text.contains("exit 128"));
+        let visible = app.tool_cards.iter().filter(|c| !c.hidden).count();
+        assert_eq!(visible, TOOL_STATUS_VISIBLE_MAX);
     }
 }
