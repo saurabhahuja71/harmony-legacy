@@ -41,7 +41,10 @@ fn message_to_text(msg: &Message) -> String {
     match msg {
         Message::System { content } => format!("[system] {content}"),
         Message::User { content } => format!("[user] {content}"),
-        Message::Assistant { content, tool_calls } => {
+        Message::Assistant {
+            content,
+            tool_calls,
+        } => {
             let mut s = format!("[assistant] {}", content.as_deref().unwrap_or(""));
             if let Some(calls) = tool_calls {
                 for call in calls {

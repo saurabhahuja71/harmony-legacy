@@ -49,7 +49,9 @@ impl Tool for ReadFileTool {
 
         let lines: Vec<&str> = content.lines().collect();
         let start = offset.saturating_sub(1);
-        let end = limit.map(|l| (start + l).min(lines.len())).unwrap_or(lines.len());
+        let end = limit
+            .map(|l| (start + l).min(lines.len()))
+            .unwrap_or(lines.len());
 
         let output: String = lines[start..end]
             .iter()
@@ -118,7 +120,8 @@ impl Tool for WriteFileTool {
         }
         tokio::fs::write(&resolved, content).await?;
 
-        self.audit.log("write_file", "write", json!({ "path": path }), true);
+        self.audit
+            .log("write_file", "write", json!({ "path": path }), true);
 
         Ok(ToolResult {
             output: format!("Wrote {} bytes to {}", content.len(), path),
@@ -195,7 +198,8 @@ impl Tool for EditFileTool {
         };
 
         tokio::fs::write(&resolved, &new_content).await?;
-        self.audit.log("edit_file", "edit", json!({ "path": path }), true);
+        self.audit
+            .log("edit_file", "edit", json!({ "path": path }), true);
 
         Ok(ToolResult {
             output: format!("Edited {path}"),
@@ -251,7 +255,11 @@ impl Tool for ListDirTool {
                     .path()
                     .strip_prefix(self.sandbox.workspace())
                     .unwrap_or(entry.path());
-                let kind = if entry.file_type().is_dir() { "dir" } else { "file" };
+                let kind = if entry.file_type().is_dir() {
+                    "dir"
+                } else {
+                    "file"
+                };
                 entries.push(format!("{kind}\t{}", rel.display()));
             }
         } else {
@@ -263,7 +271,8 @@ impl Tool for ListDirTool {
             }
         }
 
-        self.audit.log("list_dir", "list", json!({ "path": path }), true);
+        self.audit
+            .log("list_dir", "list", json!({ "path": path }), true);
 
         Ok(ToolResult {
             output: entries.join("\n"),

@@ -19,6 +19,8 @@ pub struct ForgeConfig {
     pub session: SessionConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub autonomy: AutonomyConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +150,36 @@ pub struct SessionConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutonomyConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub plan_before_action: bool,
+    #[serde(default = "default_true")]
+    pub reflection_after_actions: bool,
+    #[serde(default = "default_true")]
+    pub require_verification: bool,
+    #[serde(default = "default_no_progress_turns")]
+    pub max_no_progress_turns: u32,
+    #[serde(default = "default_recovery_attempts")]
+    pub max_recovery_attempts: u32,
+    #[serde(default)]
+    pub project_memory: bool,
+    #[serde(default = "default_memory_path")]
+    pub project_memory_path: PathBuf,
+}
+
+fn default_no_progress_turns() -> u32 {
+    2
+}
+fn default_recovery_attempts() -> u32 {
+    2
+}
+fn default_memory_path() -> PathBuf {
+    PathBuf::from(".harmony/memory.md")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpConfig {
     #[serde(default)]
     pub servers: Vec<McpServerConfig>,
@@ -190,14 +222,18 @@ fn default_ssh_port() -> u16 {
 fn default_shell_timeout() -> u64 {
     120
 }
-fn default_session_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("FORGE_SESSION_DIR") {
-        return PathBuf::from(path);
-    }
+fn harmony_home() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".forge")
-        .join("sessions")
+        .join(".harmony")
+}
+fn default_session_dir() -> PathBuf {
+    if let Some(path) =
+        std::env::var_os("HARMONY_SESSION_DIR").or_else(|| std::env::var_os("FORGE_SESSION_DIR"))
+    {
+        return PathBuf::from(path);
+    }
+    harmony_home().join("sessions")
 }
 fn default_context_window() -> usize {
     128_000
@@ -206,7 +242,7 @@ fn default_summarize_threshold() -> usize {
     100_000
 }
 fn default_system_prompt() -> String {
-    "You are Forge, a precise and capable coding agent. \
+    "You are harmony, a precise and autonomous coding agent. Plan before acting and use tools for evidence. For changes: inspect, edit, inspect the diff, and run focused verification before declaring completion. Never claim success from reasoning alone. \
      Use tools to read, search, edit, and execute code. \
      Tool command arguments must be executable text, never the workspace path; \
      the tool already runs in its configured working directory. \
@@ -342,6 +378,7 @@ impl Default for ForgeConfig {
             ssh: SshConfig::default(),
             session: SessionConfig::default(),
             mcp: McpConfig::default(),
+            autonomy: AutonomyConfig::default(),
         }
     }
 }
@@ -406,6 +443,21 @@ impl Default for SessionConfig {
             auto_save: true,
             context_window: default_context_window(),
             summarize_threshold: default_summarize_threshold(),
+        }
+    }
+}
+
+impl Default for AutonomyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            plan_before_action: true,
+            reflection_after_actions: true,
+            require_verification: true,
+            max_no_progress_turns: default_no_progress_turns(),
+            max_recovery_attempts: default_recovery_attempts(),
+            project_memory: false,
+            project_memory_path: default_memory_path(),
         }
     }
 }
@@ -541,23 +593,31 @@ impl ForgeConfig {
         if default_path.exists() {
             return Self::load(&default_path);
         }
+        let legacy_path = Self::legacy_config_path();
+        if legacy_path.exists() {
+            return Self::load(&legacy_path);
+        }
         let mut config = Self::default();
         config.apply_environment_overrides();
         Ok(config)
     }
 
     pub fn default_config_path() -> PathBuf {
+        harmony_home().join("config.toml")
+    }
+    pub fn legacy_config_path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(".forge")
-            .join("config.toml")
+            .join(".forge/config.toml")
     }
 
     /// Apply launcher-provided writable runtime paths after loading the file.
     /// This must happen after deserialization so S2 configs cannot force state
     /// back into a read-only home directory.
     fn apply_environment_overrides(&mut self) {
-        if let Some(path) = std::env::var_os("FORGE_SESSION_DIR") {
+        if let Some(path) = std::env::var_os("HARMONY_SESSION_DIR")
+            .or_else(|| std::env::var_os("FORGE_SESSION_DIR"))
+        {
             self.session.storage_dir = PathBuf::from(path);
         }
         if let Some(path) = std::env::var_os("FORGE_AUDIT_LOG_PATH") {

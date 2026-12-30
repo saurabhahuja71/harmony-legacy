@@ -105,7 +105,8 @@ impl Tool for GitDiffTool {
             .map_err(|e| ToolError::Execution(e.to_string()))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        self.audit.log("git_diff", "diff", json!({ "path": path }), true);
+        self.audit
+            .log("git_diff", "diff", json!({ "path": path }), true);
 
         Ok(ToolResult {
             output: stdout.to_string(),
@@ -147,19 +148,15 @@ impl Tool for GitLogTool {
     async fn execute(&self, arguments: Value) -> Result<ToolResult, ToolError> {
         let limit = arguments["limit"].as_u64().unwrap_or(10);
         let output = tokio::process::Command::new("git")
-            .args([
-                "log",
-                &format!("-{limit}"),
-                "--oneline",
-                "--decorate",
-            ])
+            .args(["log", &format!("-{limit}"), "--oneline", "--decorate"])
             .current_dir(self.sandbox.workspace())
             .output()
             .await
             .map_err(|e| ToolError::Execution(e.to_string()))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        self.audit.log("git_log", "log", json!({ "limit": limit }), true);
+        self.audit
+            .log("git_log", "log", json!({ "limit": limit }), true);
 
         Ok(ToolResult {
             output: stdout.to_string(),
@@ -229,7 +226,12 @@ impl Tool for GitCommitTool {
         let stderr = String::from_utf8_lossy(&commit.stderr);
         let output = format!("{stdout}{stderr}");
 
-        self.audit.log("git_commit", "commit", json!({ "message": message }), commit.status.success());
+        self.audit.log(
+            "git_commit",
+            "commit",
+            json!({ "message": message }),
+            commit.status.success(),
+        );
 
         Ok(ToolResult {
             output,

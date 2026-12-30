@@ -1,12 +1,12 @@
-# Forge
+# harmony
 
-**Forge** is a local-first, production-oriented terminal coding agent written in Rust. It combines a streaming LLM agent loop, safe file/shell tools, parallel sub-agents, SSH remote execution, and a ratatui TUI — all driven by TOML configuration.
+**harmony** is a local-first, production-oriented terminal coding agent written in Rust. It combines a streaming LLM agent loop, safe file/shell tools, parallel sub-agents, SSH remote execution, and a ratatui TUI — all driven by TOML configuration.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    subgraph CLI["forge CLI"]
+    subgraph CLI["harmony CLI"]
         TUI[TUI - ratatui]
         Exec[Headless exec]
         Parallel[Parallel runner]
@@ -59,7 +59,7 @@ flowchart TB
 
 | Crate | Responsibility |
 |-------|----------------|
-| `forge` | CLI entrypoint (`forge`, `forge exec`, etc.) |
+| `harmony` | CLI entrypoint (`harmony`, `harmony exec`, etc.) |
 | `forge-config` | TOML configuration loading/saving |
 | `forge-core` | Agent loop, sessions, context management |
 | `forge-provider` | LLM providers + failover router |
@@ -76,7 +76,7 @@ flowchart TB
 3. LLM called with tool definitions (streaming)
 4. Tool calls executed concurrently per turn
 5. Results fed back until no more tool calls or max turns
-6. Session auto-saved to `~/.forge/sessions/`
+6. Session auto-saved to `~/.harmony/sessions/`
 
 ## Installation
 
@@ -88,19 +88,19 @@ Download the latest release from
 ```bash
 # Binary
 curl -fsSL -o forge \
-  https://github.com/saurabhahuja71/agentcode/releases/download/v1.1.0/forge
+  https://github.com/saurabhahuja71/harmony/releases/latest/download/harmony
 chmod +x forge
 sudo mv forge /usr/local/bin/
 
 # Or tarball + checksums
-curl -fsSL -O https://github.com/saurabhahuja71/agentcode/releases/download/v1.1.0/forge-linux-x86_64.tar.gz
+curl -fsSL -O https://github.com/saurabhahuja71/harmony/releases/latest/download/harmony-linux-x86_64.tar.gz
 curl -fsSL -O https://github.com/saurabhahuja71/agentcode/releases/download/v1.1.0/SHA256SUMS
 sha256sum -c SHA256SUMS
 tar xzf forge-linux-x86_64.tar.gz
 chmod +x forge && sudo mv forge /usr/local/bin/
 
-forge --version   # forge 1.1.0
-forge init        # writes ~/.forge/config.toml
+harmony --version   # forge 1.1.0
+harmony init        # writes ~/.harmony/config.toml
 ```
 
 **Runtime:** Linux x86_64 (glibc). Optional: `git` (worktrees / git tools), `ssh` (remote tools).
@@ -113,26 +113,26 @@ forge init        # writes ~/.forge/config.toml
 git clone https://github.com/saurabhahuja71/agentcode.git
 cd agentcode
 cargo build --release
-cargo install --path crates/forge
-forge init
+cargo install --path crates/forge --bin harmony
+harmony init
 ```
 
-Config is written to `~/.forge/config.toml`. See [`config.example.toml`](config.example.toml) for all options. Local stacks (Ollama / SGLang) are documented below and in that example file.
+Config is written to `~/.harmony/config.toml`. See [`config.example.toml`](config.example.toml) for all options. Local stacks (Ollama / SGLang) are documented below and in that example file.
 
 ## Quick start
 
 ```bash
 # Trust workspace and start interactive TUI
-forge --trust
+harmony --trust
 
 # Headless single task
-forge exec "list all Rust files and summarize the project structure"
+harmony exec "list all Rust files and summarize the project structure"
 
 # Override model
-forge --model gpt-4o --trust
+harmony --model gpt-4o --trust
 
 # Resume a session
-forge chat --session <session-id>
+harmony chat --session <session-id>
 ```
 
 ### Provider setup
@@ -153,7 +153,7 @@ ollama pull qwen2.5-coder:32b
 # or: ollama pull llama3.2
 ```
 
-`~/.forge/config.toml` (or pass `-c path/to.toml`):
+`~/.harmony/config.toml` (or pass `-c path/to.toml`):
 
 ```toml
 [agent]
@@ -173,9 +173,9 @@ priority = 10
 ```
 
 ```bash
-forge --trust
+harmony --trust
 # or one-shot with an alternate config
-forge --config config.example.toml --trust exec "summarize this repo"
+harmony --config config.example.toml --trust exec "summarize this repo"
 ```
 
 Tips:
@@ -209,9 +209,9 @@ priority = 1
 
 ```bash
 # After SGLang is listening (local or via SSH tunnel to :30000)
-forge --config ~/.forge/config.toml --trust
+harmony --config ~/.harmony/config.toml --trust
 # smoke test
-forge --trust exec "reply with the single word: pong"
+harmony --trust exec "reply with the single word: pong"
 ```
 
 Tips:
@@ -290,17 +290,17 @@ PUT, PATCH, and DELETE requests to explicit `http://` or `https://` URLs. Set
 
 ```bash
 forge                          # Interactive TUI
-forge exec "task"              # Headless execution
-forge exec "task" --format json
-forge parallel --tasks "fix tests; update docs"
-forge sessions list
-forge sessions delete <id>
-forge ssh list
-forge ssh connect prod
-forge ssh exec prod "uptime"
-forge debug analyze error.log
-forge debug start -- ./myapp --arg
-forge init                     # Create ~/.forge/config.toml
+harmony exec "task"              # Headless execution
+harmony exec "task" --format json
+harmony parallel --tasks "fix tests; update docs"
+harmony sessions list
+harmony sessions delete <id>
+harmony ssh list
+harmony ssh connect prod
+harmony ssh exec prod "uptime"
+harmony debug analyze error.log
+harmony debug start -- ./myapp --arg
+harmony init                     # Create ~/.harmony/config.toml
 ```
 
 ### Flags
@@ -340,7 +340,7 @@ forge init                     # Create ~/.forge/config.toml
 
 ## MCP integration
 
-Configure MCP servers in `~/.forge/config.toml`. Tools are auto-registered as `mcp_<server>_<tool>`:
+Configure MCP servers in `~/.harmony/config.toml`. Tools are auto-registered as `mcp_<server>_<tool>`:
 
 ```toml
 [[mcp.servers]]
@@ -355,19 +355,19 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"]
 - **Path sandbox:** File operations restricted to workspace by default
 - **Command allow-list:** Only approved commands can run via `shell` tool
 - **Destructive confirmation:** `rm`, `git reset --hard`, etc. require confirmation (unless `--full-auto`)
-- **Audit log:** All tool calls logged to `~/.forge/audit.log`
+- **Audit log:** All tool calls logged to `~/.harmony/audit.log`
 
 ## Parallel execution
 
 ```bash
-forge parallel --tasks "add unit tests for auth; document API endpoints; fix clippy warnings"
+harmony parallel --tasks "add unit tests for auth; document API endpoints; fix clippy warnings"
 ```
 
 Each task runs in an isolated agent session concurrently. In git repos, tasks automatically use **git worktrees** for safe parallel edits.
 
 ## SSH
 
-Configure hosts in `~/.forge/config.toml`:
+Configure hosts in `~/.harmony/config.toml`:
 
 ```toml
 [[ssh.hosts]]
@@ -379,19 +379,19 @@ identity_file = "~/.ssh/id_ed25519"
 ```
 
 ```bash
-forge ssh connect prod
-forge ssh exec prod "journalctl -u myapp -n 50"
+harmony ssh connect prod
+harmony ssh exec prod "journalctl -u myapp -n 50"
 ```
 
 ## Debugging
 
 ```bash
 # Analyze error logs
-forge debug analyze /var/log/app.log
+harmony debug analyze /var/log/app.log
 
 # Launch interactive debugger
-forge debug start -- ./target/debug/myapp
-forge debug start --debugger gdb -- ./myapp
+harmony debug start -- ./target/debug/myapp
+harmony debug start --debugger gdb -- ./myapp
 ```
 
 ## Configuration
@@ -409,7 +409,7 @@ Key sections:
 
 ## Extensibility
 
-- **Skills/plugins:** Load from `skills/` or `~/.forge/skills/` — each directory with a `SKILL.md` file
+- **Skills/plugins:** Load from `skills/` or `~/.harmony/skills/` — each directory with a `SKILL.md` file
 - **MCP client:** `[[mcp.servers]]` config section — tools auto-registered as `mcp_<server>_<tool>`
 - **Hooks:** Pre/post tool and turn lifecycle via `HookRegistry` (see `docs/ARCHITECTURE.md`)
 - **tree-sitter:** Code intelligence layer upgrade (planned)
@@ -422,7 +422,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full implementation status 
 ```bash
 cargo build
 cargo test
-RUST_LOG=forge=debug forge --trust exec "hello"
+RUST_LOG=forge=debug harmony --trust exec "hello"
 ```
 
 ## License
@@ -436,7 +436,18 @@ Harmony can use OCI-hosted Grok through its OpenAI-compatible Chat Completions e
 ```bash
 export OCI_GENAI_API_KEY="$(<"$HOME/.oci/oci-genai-iad.key")"
 export OCI_GENAI_PROJECT_ID="your-generative-ai-project-ocid"
-forge --config config.oci-grok.toml --trust
+harmony --config config.oci-grok.toml --trust
 ```
 
 The preset selects `xai.grok-4.7`, sends OCI's required `OpenAI-Project` header, and keeps destructive actions in permission-prompt mode. The local `oh` launcher supplies the same environment without storing credentials in this repository.
+
+## Goal-oriented autonomy
+
+Harmony persists goal criteria and evidence with every session. For code changes it requires inspection, an edit, diff review, and successful focused verification before it can report completion. Repeated failed tool actions are recorded as recovery attempts; after the bounded retry threshold Harmony stops and requests user direction instead of looping.
+
+```bash
+harmony eval --all --format json
+harmony upgrade
+```
+
+Harmony stores new config, sessions, skills, and logs in `~/.harmony/`. It still reads an existing `~/.forge/config.toml` when no Harmony config exists, preserving older installations.

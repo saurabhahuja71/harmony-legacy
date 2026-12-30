@@ -42,10 +42,7 @@ impl Tool for CodeOutlineTool {
 
         let resolved = self.sandbox.resolve_path(path)?;
         let content = tokio::fs::read_to_string(&resolved).await?;
-        let ext = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
+        let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or("");
 
         let outline = match ext {
             "rs" => outline_rust(&content),
@@ -55,7 +52,8 @@ impl Tool for CodeOutlineTool {
             _ => outline_generic(&content),
         };
 
-        self.audit.log("code_outline", "outline", json!({ "path": path }), true);
+        self.audit
+            .log("code_outline", "outline", json!({ "path": path }), true);
 
         Ok(ToolResult {
             output: outline,
@@ -69,9 +67,19 @@ fn outline_rust(content: &str) -> String {
     for (line_no, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with("pub fn ") || trimmed.starts_with("fn ") {
-            items.push(format!("{}:{} function {}", line_no + 1, line_no + 1, trimmed));
+            items.push(format!(
+                "{}:{} function {}",
+                line_no + 1,
+                line_no + 1,
+                trimmed
+            ));
         } else if trimmed.starts_with("pub struct ") || trimmed.starts_with("struct ") {
-            items.push(format!("{}:{} struct {}", line_no + 1, line_no + 1, trimmed));
+            items.push(format!(
+                "{}:{} struct {}",
+                line_no + 1,
+                line_no + 1,
+                trimmed
+            ));
         } else if trimmed.starts_with("pub enum ") || trimmed.starts_with("enum ") {
             items.push(format!("{}:{} enum {}", line_no + 1, line_no + 1, trimmed));
         } else if trimmed.starts_with("pub trait ") || trimmed.starts_with("trait ") {

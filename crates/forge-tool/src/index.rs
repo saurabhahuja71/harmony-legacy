@@ -175,9 +175,7 @@ fn extract_symbols(content: &str, ext: &str) -> Vec<String> {
     for line in content.lines().take(500) {
         let trimmed = line.trim();
         let symbol = match ext {
-            "rs" if trimmed.starts_with("pub fn ") || trimmed.starts_with("fn ") => {
-                Some(trimmed)
-            }
+            "rs" if trimmed.starts_with("pub fn ") || trimmed.starts_with("fn ") => Some(trimmed),
             "rs" if trimmed.starts_with("pub struct ")
                 || trimmed.starts_with("struct ")
                 || trimmed.starts_with("pub enum ")
@@ -189,10 +187,11 @@ fn extract_symbols(content: &str, ext: &str) -> Vec<String> {
             }
             "go" if trimmed.starts_with("func ") => Some(trimmed),
             "py" if trimmed.starts_with("def ") || trimmed.starts_with("class ") => Some(trimmed),
-            "js" | "ts" | "tsx" | "jsx" if trimmed.starts_with("function ")
-                || trimmed.starts_with("export function ")
-                || trimmed.starts_with("class ")
-                || trimmed.starts_with("export class ") =>
+            "js" | "ts" | "tsx" | "jsx"
+                if trimmed.starts_with("function ")
+                    || trimmed.starts_with("export function ")
+                    || trimmed.starts_with("class ")
+                    || trimmed.starts_with("export class ") =>
             {
                 Some(trimmed)
             }
@@ -243,16 +242,19 @@ pub fn new_index_tools(
 
 impl ProjectIndexTool {
     fn ensure_index(&self) -> Result<(), ToolError> {
-        let needs_build = self.index.read().map_err(|_| {
-            ToolError::Execution("index lock poisoned".into())
-        })?.is_none();
+        let needs_build = self
+            .index
+            .read()
+            .map_err(|_| ToolError::Execution("index lock poisoned".into()))?
+            .is_none();
 
         if needs_build {
             let workspace = self.sandbox.workspace().to_path_buf();
             let built = ProjectIndex::build(&workspace);
-            let mut guard = self.index.write().map_err(|_| {
-                ToolError::Execution("index lock poisoned".into())
-            })?;
+            let mut guard = self
+                .index
+                .write()
+                .map_err(|_| ToolError::Execution("index lock poisoned".into()))?;
             *guard = Some(built);
         }
         Ok(())
@@ -285,9 +287,10 @@ impl Tool for ProjectIndexTool {
     async fn execute(&self, arguments: Value) -> Result<ToolResult, ToolError> {
         let refresh = arguments["refresh"].as_bool().unwrap_or(false);
         if refresh {
-            let mut guard = self.index.write().map_err(|_| {
-                ToolError::Execution("index lock poisoned".into())
-            })?;
+            let mut guard = self
+                .index
+                .write()
+                .map_err(|_| ToolError::Execution("index lock poisoned".into()))?;
             *guard = None;
         }
         self.ensure_index()?;
@@ -300,8 +303,12 @@ impl Tool for ProjectIndexTool {
             .map(|idx| idx.summary())
             .unwrap_or_else(|| "Index empty".into());
 
-        self.audit
-            .log("project_index", "build", json!({ "refresh": refresh }), true);
+        self.audit.log(
+            "project_index",
+            "build",
+            json!({ "refresh": refresh }),
+            true,
+        );
 
         Ok(ToolResult {
             output: summary,
@@ -361,7 +368,9 @@ impl Tool for SearchCodebaseTool {
 
         if results.is_empty() {
             return Ok(ToolResult {
-                output: format!("No matches for '{query}'. Try project_index first or broaden query."),
+                output: format!(
+                    "No matches for '{query}'. Try project_index first or broaden query."
+                ),
                 is_error: false,
             });
         }

@@ -52,6 +52,7 @@ pub mod registry;
 pub mod search;
 pub mod shell;
 pub mod skills;
+pub mod verify;
 
 pub use index::{new_index_tools, ProjectIndexTool, SearchCodebaseTool};
 

@@ -17,7 +17,9 @@ pub struct ParallelConfig {
 
 impl Default for ParallelConfig {
     fn default() -> Self {
-        Self { use_worktrees: true }
+        Self {
+            use_worktrees: true,
+        }
     }
 }
 
@@ -105,7 +107,9 @@ impl ParallelExecutor {
                 let desc = description.clone();
 
                 let run_handle = tokio::spawn(async move {
-                    agent_clone.run_turn(&mut session, desc, Some(tx), Interactivity::none()).await
+                    agent_clone
+                        .run_turn(&mut session, desc, Some(tx), Interactivity::none())
+                        .await
                 });
 
                 let mut output = String::new();
@@ -153,7 +157,11 @@ impl ParallelExecutor {
         Ok(final_results)
     }
 
-    pub async fn decompose_and_run(&self, goal: String, num_tasks: usize) -> Result<Vec<ParallelTask>> {
+    pub async fn decompose_and_run(
+        &self,
+        goal: String,
+        num_tasks: usize,
+    ) -> Result<Vec<ParallelTask>> {
         let prompt = format!(
             "Break down this goal into exactly {num_tasks} independent sub-tasks that can run in parallel. \
              Return ONLY a JSON array of strings, one task per element.\n\nGoal: {goal}"
@@ -174,8 +182,8 @@ impl ParallelExecutor {
             })
             .unwrap_or_else(|| goal.clone());
 
-        let tasks: Vec<String> = serde_json::from_str(&last_assistant)
-            .unwrap_or_else(|_| vec![goal]);
+        let tasks: Vec<String> =
+            serde_json::from_str(&last_assistant).unwrap_or_else(|_| vec![goal]);
 
         self.run_parallel(tasks).await
     }
