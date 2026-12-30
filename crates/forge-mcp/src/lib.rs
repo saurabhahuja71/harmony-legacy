@@ -10,7 +10,10 @@ use forge_tool::ToolRegistry;
 use std::sync::Arc;
 use tracing::{info, warn};
 
-pub async fn register_mcp_tools(registry: &mut ToolRegistry, config: &McpConfig) -> Result<Vec<String>> {
+pub async fn register_mcp_tools(
+    registry: &mut ToolRegistry,
+    config: &McpConfig,
+) -> Result<Vec<String>> {
     let mut registered = Vec::new();
 
     for server in &config.servers {

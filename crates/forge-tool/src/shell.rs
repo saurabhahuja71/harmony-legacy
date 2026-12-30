@@ -73,9 +73,8 @@ impl Tool for ShellTool {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let exit_code = output.status.code().unwrap_or(-1);
 
-        let result = format!(
-            "exit_code: {exit_code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-        );
+        let result =
+            format!("exit_code: {exit_code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
 
         self.audit.log(
             "shell",
@@ -97,22 +96,32 @@ impl Tool for ShellTool {
 fn expand_ssh_alias(command: &str) -> String {
     let trimmed = command.trim_start();
     let prefix_len = command.len() - trimmed.len();
-    let token_end = trimmed
-        .find(char::is_whitespace)
-        .unwrap_or(trimmed.len());
+    let token_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let name = &trimmed[..token_end];
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         return command.to_string();
     }
 
     let home = env::var_os("HOME").map(std::path::PathBuf::from);
-    let Some(home) = home else { return command.to_string() };
+    let Some(home) = home else {
+        return command.to_string();
+    };
     let path = home.join(".bashrc");
-    let Ok(contents) = fs::read_to_string(path) else { return command.to_string() };
+    let Ok(contents) = fs::read_to_string(path) else {
+        return command.to_string();
+    };
 
     for line in contents.lines() {
-        let Some(rest) = line.trim_start().strip_prefix("alias ") else { continue };
-        let Some((alias_name, value)) = rest.split_once('=') else { continue };
+        let Some(rest) = line.trim_start().strip_prefix("alias ") else {
+            continue;
+        };
+        let Some((alias_name, value)) = rest.split_once('=') else {
+            continue;
+        };
         if alias_name.trim() != name {
             continue;
         }

@@ -1,9 +1,9 @@
-pub mod openai;
 pub mod ollama;
+pub mod openai;
 pub mod router;
 
-pub use openai::OpenAiCompatibleProvider;
 pub use ollama::OllamaProvider;
+pub use openai::OpenAiCompatibleProvider;
 pub use router::ProviderRouter;
 
 use async_trait::async_trait;
@@ -17,8 +17,12 @@ pub type BoxStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
-    System { content: String },
-    User { content: String },
+    System {
+        content: String,
+    },
+    User {
+        content: String,
+    },
     Assistant {
         content: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,7 +98,12 @@ pub enum StreamEvent {
     ContentDelta(String),
     /// Model-internal reasoning/thinking text (e.g. `reasoning_content`).
     ReasoningDelta(String),
-    ToolCallDelta { index: usize, id: Option<String>, name: Option<String>, arguments_delta: String },
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments_delta: String,
+    },
     Done(ChatResponse),
     Error(String),
 }
@@ -127,5 +136,8 @@ pub trait LlmProvider: Send + Sync {
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, ProviderError>;
-    async fn chat_stream(&self, request: ChatRequest) -> Result<BoxStream<StreamEvent>, ProviderError>;
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+    ) -> Result<BoxStream<StreamEvent>, ProviderError>;
 }

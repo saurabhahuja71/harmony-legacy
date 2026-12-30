@@ -47,8 +47,7 @@ impl Tool for GrepTool {
         let max_results = arguments["max_results"].as_u64().unwrap_or(100) as usize;
 
         let resolved = self.sandbox.resolve_path(path)?;
-        let re = regex::Regex::new(pattern)
-            .map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let re = regex::Regex::new(pattern).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
 
         let mut matches = Vec::new();
         for entry in walkdir::WalkDir::new(&resolved)
@@ -57,7 +56,11 @@ impl Tool for GrepTool {
             .filter(|e| e.file_type().is_file())
         {
             if let Some(glob) = glob_filter {
-                let file_name = entry.path().file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let file_name = entry
+                    .path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
                 if !glob::Pattern::new(glob)
                     .map(|p| p.matches(file_name))
                     .unwrap_or(true)
@@ -85,7 +88,8 @@ impl Tool for GrepTool {
             }
         }
 
-        self.audit.log("grep", "search", json!({ "pattern": pattern }), true);
+        self.audit
+            .log("grep", "search", json!({ "pattern": pattern }), true);
 
         Ok(ToolResult {
             output: matches.join("\n"),
@@ -146,7 +150,8 @@ impl Tool for GlobSearchTool {
             results.push(rel.display().to_string());
         }
 
-        self.audit.log("glob", "search", json!({ "pattern": pattern }), true);
+        self.audit
+            .log("glob", "search", json!({ "pattern": pattern }), true);
 
         Ok(ToolResult {
             output: results.join("\n"),

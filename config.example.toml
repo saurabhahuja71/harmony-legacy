@@ -1,10 +1,10 @@
-# Forge configuration
-# Copy to ~/.forge/config.toml or pass with: forge --config path/to.toml
+# Harmony configuration
+# Copy to ~/.harmony/config.toml or pass with: forge --config path/to.toml
 #
 # Local stacks that work well:
 #   - Ollama (kind = "ollama") — daily GGUF coding models
 #   - SGLang / vLLM / llama.cpp server (kind = "openai_compatible")
-# base_url is the server root; Forge appends /v1/chat/completions when needed.
+# base_url is the server root; Harmony appends /v1/chat/completions when needed.
 
 [agent]
 model = "llama3.2"
@@ -13,7 +13,7 @@ max_tokens = 8192
 max_turns = 50
 full_auto = false
 permission_mode = "allow"
-system_prompt = "You are Forge, a precise and capable coding agent. Prefer tools (read, search, shell, edit) over guessing."
+system_prompt = "You are harmony, a precise and capable coding agent. Prefer tools (read, search, shell, edit) over guessing."
 
 # Providers are tried in priority order (lower = first)
 [[providers]]
@@ -75,7 +75,7 @@ http = true
 shell_timeout_secs = 120
 
 [session]
-# storage_dir defaults to ~/.forge/sessions
+# storage_dir defaults to ~/.harmony/sessions
 auto_save = true
 context_window = 128000
 summarize_threshold = 100000
@@ -104,3 +104,13 @@ summarize_threshold = 100000
 # priority = 1
 # [providers.headers]
 # OpenAI-Project = "${OCI_GENAI_PROJECT_ID}"
+
+[autonomy]
+enabled = true
+plan_before_action = true
+reflection_after_actions = true
+require_verification = true
+max_no_progress_turns = 2
+max_recovery_attempts = 2
+project_memory = false
+project_memory_path = ".harmony/memory.md"

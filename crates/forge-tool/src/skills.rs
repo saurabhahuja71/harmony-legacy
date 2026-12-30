@@ -58,12 +58,10 @@ impl SkillLoader {
         if self.skills.is_empty() {
             return String::new();
         }
-        let mut ctx = String::from("Available skills (read the skill file for full instructions):\n");
+        let mut ctx =
+            String::from("Available skills (read the skill file for full instructions):\n");
         for skill in &self.skills {
-            ctx.push_str(&format!(
-                "- {}: {}\n",
-                skill.name, skill.description
-            ));
+            ctx.push_str(&format!("- {}: {}\n", skill.name, skill.description));
         }
         ctx
     }

@@ -40,7 +40,13 @@ impl Tool for McpTool {
     }
 
     fn parameters_schema(&self) -> Value {
-        if self.schema.is_null() || self.schema.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        if self.schema.is_null()
+            || self
+                .schema
+                .as_object()
+                .map(|o| o.is_empty())
+                .unwrap_or(true)
+        {
             serde_json::json!({ "type": "object", "properties": {} })
         } else {
             self.schema.clone()

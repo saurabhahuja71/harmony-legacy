@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
+    Planning,
     Active,
+    Verifying,
     Complete,
     Blocked,
+    NeedsUserInput,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,12 +35,33 @@ pub struct Evidence {
     pub recorded_at: DateTime<Utc>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub id: String,
+    pub description: String,
+    pub success_criterion: String,
+    pub status: CriterionStatus,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryAttempt {
+    pub reason: String,
+    pub strategy: String,
+    pub recorded_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRunState {
     pub goal: String,
     pub status: TaskStatus,
     pub criteria: Vec<TaskCriterion>,
     pub evidence: Vec<Evidence>,
     pub blocker: Option<String>,
+    #[serde(default)]
+    pub plan: Vec<PlanStep>,
+    #[serde(default)]
+    pub current_step: Option<usize>,
+    #[serde(default)]
+    pub recovery_attempts: Vec<RecoveryAttempt>,
+    #[serde(default)]
+    pub consecutive_no_progress_turns: u32,
 }
 
 impl TaskRunState {
@@ -61,7 +85,39 @@ impl TaskRunState {
             .collect(),
             evidence: vec![],
             blocker: None,
+            plan: Self::code_change_plan(),
+            current_step: Some(0),
+            recovery_attempts: vec![],
+            consecutive_no_progress_turns: 0,
         }
+    }
+    fn code_change_plan() -> Vec<PlanStep> {
+        [
+            (
+                "inspect",
+                "Inspect relevant code",
+                "Understand the target before editing",
+            ),
+            (
+                "edit",
+                "Apply the requested change",
+                "Requested files are changed",
+            ),
+            ("diff", "Review the diff", "Diff matches the goal"),
+            (
+                "verify",
+                "Run focused verification",
+                "Test/build command exits successfully",
+            ),
+        ]
+        .into_iter()
+        .map(|(id, description, success_criterion)| PlanStep {
+            id: id.into(),
+            description: description.into(),
+            success_criterion: success_criterion.into(),
+            status: CriterionStatus::Pending,
+        })
+        .collect()
     }
 
     pub fn gitlab(goal: String) -> Self {
@@ -87,6 +143,10 @@ impl TaskRunState {
             .collect(),
             evidence: vec![],
             blocker: None,
+            plan: vec![],
+            current_step: Some(0),
+            recovery_attempts: vec![],
+            consecutive_no_progress_turns: 0,
         }
     }
     pub fn pending(&self) -> Vec<&TaskCriterion> {
@@ -98,6 +158,14 @@ impl TaskRunState {
     pub fn satisfy(&mut self, id: &str, source: &str, summary: String) {
         if let Some(c) = self.criteria.iter_mut().find(|c| c.id == id) {
             c.status = CriterionStatus::Satisfied;
+            if let Some(step) = self.plan.iter_mut().find(|step| step.id == id) {
+                step.status = CriterionStatus::Satisfied;
+            }
+            self.current_step = self
+                .plan
+                .iter()
+                .position(|step| step.status == CriterionStatus::Pending);
+            self.consecutive_no_progress_turns = 0;
             self.evidence.push(Evidence {
                 criterion_id: id.into(),
                 source_tool: source.into(),
@@ -113,6 +181,13 @@ impl TaskRunState {
         }
         self.status = TaskStatus::Blocked;
         self.blocker = Some(reason);
+    }
+    pub fn record_recovery(&mut self, reason: impl Into<String>, strategy: impl Into<String>) {
+        self.recovery_attempts.push(RecoveryAttempt {
+            reason: reason.into(),
+            strategy: strategy.into(),
+            recorded_at: Utc::now(),
+        });
     }
     pub fn complete(&mut self) {
         if self.pending().is_empty()

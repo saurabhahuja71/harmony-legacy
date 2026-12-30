@@ -79,6 +79,14 @@ impl ToolRegistry {
             )));
         }
 
+        if config.shell {
+            registry.register(Arc::new(super::verify::RunTestsTool::new(
+                sandbox.clone(),
+                audit.clone(),
+                config.shell_timeout_secs,
+            )));
+        }
+
         if config.git {
             registry.register(Arc::new(super::git::GitStatusTool::new(
                 sandbox.clone(),

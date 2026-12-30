@@ -487,6 +487,17 @@ impl Agent {
                     if task.status == TaskStatus::Active {
                         if let Some((name, arguments)) = call_metadata.get(&call_id) {
                             record_code_change_evidence(task, name, arguments, &output, is_error);
+                            if is_error {
+                                task.consecutive_no_progress_turns += 1;
+                                task.record_recovery(
+                                    "tool failed",
+                                    format!("inspect the failure before retrying {name}"),
+                                );
+                                if task.consecutive_no_progress_turns >= 2 {
+                                    task.status = TaskStatus::NeedsUserInput;
+                                    task.blocker = Some("Repeated tool failures; user direction is required before another retry.".into());
+                                }
+                            }
                         }
                     }
                 }
