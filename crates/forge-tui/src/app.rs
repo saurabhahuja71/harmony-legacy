@@ -947,8 +947,14 @@ pub struct TuiApp {
 
     // NEW FIELDS FOR TEXT SELECTION AND MOUSE
     pub last_output_area: std::cell::Cell<Rect>,
+    /// Hit-test rect for the top workspace path bar.
+    pub workspace_area: Cell<Rect>,
     pub selection: Option<(usize, usize)>,
+    /// Char range into the displayed workspace bar text (` Workspace ` + path).
+    pub workspace_selection: Option<(usize, usize)>,
     pub is_selecting_mouse: bool,
+    /// True while dragging a selection on the workspace path bar.
+    pub is_selecting_workspace: bool,
     pub double_click_state: Option<(Instant, usize)>,
     pub last_click_type: ClickType,
     pub yank_buffer: String,
@@ -1021,8 +1027,11 @@ impl TuiApp {
             model_picker_original: None,
             model_picker_index,
             last_output_area: std::cell::Cell::new(Rect::default()),
+            workspace_area: std::cell::Cell::new(Rect::default()),
             selection: None,
+            workspace_selection: None,
             is_selecting_mouse: false,
+            is_selecting_workspace: false,
             double_click_state: None,
             last_click_type: ClickType::Single,
             yank_buffer: String::new(),
@@ -1149,6 +1158,9 @@ impl TuiApp {
     }
 
     pub fn copy_selection(&mut self) -> bool {
+        if self.copy_workspace_selection() {
+            return true;
+        }
         if let Some((s, e)) = self.selection {
             let start = s.min(e);
             let end = s.max(e);
@@ -1164,6 +1176,92 @@ impl TuiApp {
             }
         }
         false
+    }
+
+    /// Copy the workspace path (full path when the path region is selected).
+    pub fn copy_workspace_selection(&mut self) -> bool {
+        let Some((s, e)) = self.workspace_selection else {
+            return false;
+        };
+        let start = s.min(e);
+        let end = s.max(e);
+        if start >= end {
+            return false;
+        }
+        let width = self.workspace_area.get().width;
+        let (prefix, shown) = self.workspace_bar_parts(width);
+        let prefix_len = prefix.chars().count();
+        // Prefer the real absolute path whenever the selection touches the path.
+        let text = if end > prefix_len {
+            self.workspace_path.clone()
+        } else {
+            let bar: String = format!("{prefix}{shown}");
+            let bar_chars: Vec<char> = bar.chars().collect();
+            let end = end.min(bar_chars.len());
+            let start = start.min(end);
+            if start >= end {
+                return false;
+            }
+            bar_chars[start..end].iter().collect::<String>().trim().to_string()
+        };
+        if text.is_empty() {
+            return false;
+        }
+        if write_clipboard(&text, self) {
+            self.status = "copied workspace path".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn workspace_bar_parts(&self, width: u16) -> (String, String) {
+        let prefix = " Workspace ".to_string();
+        let path = self.workspace_path.clone();
+        let available = width.saturating_sub(prefix.len() as u16).saturating_sub(1) as usize;
+        let shown = if available == 0 {
+            String::new()
+        } else if path.chars().count() <= available {
+            path
+        } else if available <= 1 {
+            "…".into()
+        } else {
+            let keep = available.saturating_sub(1);
+            let suffix: String = path
+                .chars()
+                .rev()
+                .take(keep)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("…{suffix}")
+        };
+        (prefix, shown)
+    }
+
+    fn workspace_contains(&self, x: u16, y: u16) -> bool {
+        let area = self.workspace_area.get();
+        area.width > 0
+            && x >= area.x
+            && x < area.x.saturating_add(area.width)
+            && y >= area.y
+            && y < area.y.saturating_add(area.height.max(1))
+    }
+
+    /// Map a screen column on the workspace bar to a char index in the bar text.
+    fn map_workspace_col_to_idx(&self, x: u16) -> Option<usize> {
+        let area = self.workspace_area.get();
+        if area.width == 0 || !self.workspace_contains(x, area.y) {
+            return None;
+        }
+        let (prefix, shown) = self.workspace_bar_parts(area.width);
+        let bar_len = prefix.chars().count() + shown.chars().count();
+        if bar_len == 0 {
+            return None;
+        }
+        let col = x.saturating_sub(area.x) as usize;
+        Some(col.min(bar_len.saturating_sub(1)))
     }
 
     fn paste_from_clipboard(&mut self) -> bool {
@@ -1862,6 +1960,7 @@ impl TuiApp {
         };
         self.side_area.set(side_area);
         self.last_output_area.set(output_area);
+        self.workspace_area.set(workspace_area);
 
         frame.render_widget(self.workspace_bar(workspace_area.width), workspace_area);
 
@@ -2206,43 +2305,57 @@ impl TuiApp {
     }
 
     /// Top bar: full workspace / folder path (left-elide only if wider than the terminal).
+    /// No solid background — matches the terminal so mouse selection is readable.
     fn workspace_bar(&self, width: u16) -> Paragraph<'static> {
-        let prefix = " Workspace ";
-        let path = self.workspace_path.clone();
-        let available = width.saturating_sub(prefix.len() as u16).saturating_sub(1) as usize;
-        let shown = if available == 0 {
-            String::new()
-        } else if path.chars().count() <= available {
-            path
-        } else if available <= 1 {
-            "…".into()
-        } else {
-            // Keep the end of the path (most specific folders).
-            let keep = available.saturating_sub(1);
-            let suffix: String = path
-                .chars()
-                .rev()
-                .take(keep)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            format!("…{suffix}")
+        let (prefix, shown) = self.workspace_bar_parts(width);
+        let (sel_start, sel_end) = match self.workspace_selection {
+            Some((s, e)) => (s.min(e), s.max(e)),
+            None => (0, 0),
         };
-        Paragraph::new(Line::from(vec![
-            Span::styled(
+        let has_sel = sel_start < sel_end;
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut idx = 0usize;
+        for (part, base) in [
+            (
                 prefix,
                 Style::default()
                     .fg(THEME.text_accent)
-                    .add_modifier(Modifier::BOLD)
-                    .bg(THEME.surface_alt),
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                shown,
-                Style::default().fg(THEME.text).bg(THEME.surface_alt),
-            ),
-        ]))
-        .style(Style::default().bg(THEME.surface_alt))
+            (shown, Style::default().fg(THEME.text)),
+        ] {
+            if part.is_empty() {
+                continue;
+            }
+            let part_chars: Vec<char> = part.chars().collect();
+            let part_len = part_chars.len();
+            let part_end = idx + part_len;
+            if !has_sel || sel_end <= idx || sel_start >= part_end {
+                spans.push(Span::styled(part, base));
+            } else {
+                let local_sel_start = sel_start.saturating_sub(idx).min(part_len);
+                let local_sel_end = sel_end.saturating_sub(idx).min(part_len);
+                if local_sel_start > 0 {
+                    let before: String = part_chars[..local_sel_start].iter().collect();
+                    spans.push(Span::styled(before, base));
+                }
+                if local_sel_end > local_sel_start {
+                    let mid: String = part_chars[local_sel_start..local_sel_end].iter().collect();
+                    spans.push(Span::styled(
+                        mid,
+                        Style::default()
+                            .fg(THEME.selection_fg)
+                            .bg(THEME.selection_bg),
+                    ));
+                }
+                if local_sel_end < part_len {
+                    let after: String = part_chars[local_sel_end..].iter().collect();
+                    spans.push(Span::styled(after, base));
+                }
+            }
+            idx = part_end;
+        }
+        Paragraph::new(Line::from(spans))
     }
 
     fn status_bar(&self, width: u16) -> Line<'static> {
@@ -3052,6 +3165,18 @@ pub async fn run_tui(
                             if app.mouse_enabled {
                                 match mouse_event.kind {
                                     crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                                        // Workspace path bar: select like output (copy full path on release).
+                                        if app.workspace_contains(mouse_event.column, mouse_event.row) {
+                                            if let Some(idx) = app.map_workspace_col_to_idx(mouse_event.column) {
+                                                app.selection = None;
+                                                app.is_selecting_mouse = false;
+                                                app.is_selecting_workspace = true;
+                                                app.workspace_selection = Some((idx, idx));
+                                            }
+                                            continue;
+                                        }
+                                        app.workspace_selection = None;
+                                        app.is_selecting_workspace = false;
                                         // Options modal: click a list row to select it.
                                         // Ignore transcript clicks while the modal is open.
                                         if app.pending_options.is_some() {
@@ -3133,7 +3258,13 @@ pub async fn run_tui(
                                         }
                                     }
                                     crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
-                                        if app.is_selecting_mouse {
+                                        if app.is_selecting_workspace {
+                                            if let Some(idx) = app.map_workspace_col_to_idx(mouse_event.column) {
+                                                if let Some((start, _)) = app.workspace_selection {
+                                                    app.workspace_selection = Some((start, idx));
+                                                }
+                                            }
+                                        } else if app.is_selecting_mouse {
                                             if let Some(char_idx) = app.map_coordinates_to_char_idx(mouse_event.column, mouse_event.row) {
                                                 if let Some((start, _)) = app.selection {
                                                     app.selection = Some((start, char_idx));
@@ -3142,7 +3273,27 @@ pub async fn run_tui(
                                         }
                                     }
                                     crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
-                                        if app.is_selecting_mouse {
+                                        if app.is_selecting_workspace {
+                                            app.is_selecting_workspace = false;
+                                            if let Some(idx) = app.map_workspace_col_to_idx(mouse_event.column) {
+                                                if let Some((start, _)) = app.workspace_selection {
+                                                    app.workspace_selection = Some((start, idx));
+                                                }
+                                            }
+                                            // Click without drag: select the whole path region.
+                                            if let Some((s, e)) = app.workspace_selection {
+                                                if s == e {
+                                                    let (prefix, shown) =
+                                                        app.workspace_bar_parts(app.workspace_area.get().width);
+                                                    let p = prefix.chars().count();
+                                                    let end = p + shown.chars().count();
+                                                    if end > p {
+                                                        app.workspace_selection = Some((p, end));
+                                                    }
+                                                }
+                                            }
+                                            app.copy_selection();
+                                        } else if app.is_selecting_mouse {
                                             app.is_selecting_mouse = false;
                                             if let Some(char_idx) = app.map_coordinates_to_char_idx(mouse_event.column, mouse_event.row) {
                                                 if let Some((start, _)) = app.selection {
@@ -3205,7 +3356,9 @@ pub async fn run_tui(
             {
                 app.mouse_enabled = !app.mouse_enabled;
                 app.selection = None;
+                app.workspace_selection = None;
                 app.is_selecting_mouse = false;
+                app.is_selecting_workspace = false;
                 let state = if app.mouse_enabled {
                     "interactive"
                 } else {
@@ -3765,6 +3918,8 @@ pub async fn run_tui(
                                     }
                                 } else {
                                     app.selection = None;
+                                    app.workspace_selection = None;
+                                    app.is_selecting_workspace = false;
                                     app.input_selection_start = None;
                                     app.show_help = false;
                                     app.close_model_picker();
@@ -4110,6 +4265,7 @@ async fn handle_slash_command(
             app.output_text.clear();
             app.tool_cards.clear();
             app.selection = None;
+            app.workspace_selection = None;
             app.scroll_offset = None;
             app.push_output("New session started", Style::default().fg(THEME.success));
         }
