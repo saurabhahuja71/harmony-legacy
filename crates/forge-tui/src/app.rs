@@ -1810,21 +1810,21 @@ impl TuiApp {
         } else {
             3
         };
-        // Top: shortcuts · Middle: transcript (+ inline options) · live status · Input
+        // Output · live status · Input · shortcuts (bottom).
         // Status sits just above Input so running/idle is visible before typing.
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(1), // shortcuts
                 Constraint::Min(5),    // output (+ options)
                 Constraint::Length(1), // live status (thinking / idle / …)
                 Constraint::Length(input_h),
+                Constraint::Length(1), // shortcuts (bottom)
             ])
             .split(area);
-        let shortcuts_area = chunks[0];
-        let middle = chunks[1];
-        let status_area = chunks[2];
-        let input_area = chunks[3];
+        let middle = chunks[0];
+        let status_area = chunks[1];
+        let input_area = chunks[2];
+        let shortcuts_area = chunks[3];
 
         // Middle row: output transcript | todo side panel.
         let side_w = ((middle.width * self.todo_panel_pct) / 100).clamp(18, 44);
