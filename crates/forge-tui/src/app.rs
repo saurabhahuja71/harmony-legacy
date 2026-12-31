@@ -12,7 +12,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+        Block, Borders, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
         ScrollbarState, Wrap,
     },
     Frame,
@@ -819,6 +819,8 @@ struct OptionsState {
     options: Vec<String>,
     selected: usize,
     custom: String,
+    /// Char index into `custom` for editing (arrows / backspace / insert).
+    custom_cursor: usize,
 }
 
 impl OptionsState {
@@ -828,6 +830,101 @@ impl OptionsState {
         } else {
             self.custom.trim().to_string()
         }
+    }
+
+    fn custom_selected(&self) -> bool {
+        self.selected >= self.options.len()
+    }
+
+    fn insert_custom_char(&mut self, c: char) {
+        let mut chars: Vec<char> = self.custom.chars().collect();
+        let idx = self.custom_cursor.min(chars.len());
+        chars.insert(idx, c);
+        self.custom = chars.into_iter().collect();
+        self.custom_cursor = idx + 1;
+        self.selected = self.options.len();
+    }
+
+    fn backspace_custom(&mut self) {
+        if self.custom_cursor == 0 {
+            self.selected = self.options.len();
+            return;
+        }
+        let mut chars: Vec<char> = self.custom.chars().collect();
+        let idx = self.custom_cursor - 1;
+        if idx < chars.len() {
+            chars.remove(idx);
+            self.custom = chars.into_iter().collect();
+            self.custom_cursor = idx;
+        }
+        self.selected = self.options.len();
+    }
+
+    fn delete_custom(&mut self) {
+        let mut chars: Vec<char> = self.custom.chars().collect();
+        if self.custom_cursor < chars.len() {
+            chars.remove(self.custom_cursor);
+            self.custom = chars.into_iter().collect();
+        }
+        self.selected = self.options.len();
+    }
+
+    fn move_custom_cursor(&mut self, delta: isize) {
+        let len = self.custom.chars().count() as isize;
+        let next = (self.custom_cursor as isize + delta).clamp(0, len) as usize;
+        self.custom_cursor = next;
+        self.selected = self.options.len();
+    }
+
+    /// (row, col) of the custom cursor for a given wrap width (no hard newlines expected).
+    fn custom_cursor_row_col(&self, wrap_width: u16) -> (u16, u16) {
+        let w = wrap_width.max(1) as usize;
+        let chars: Vec<char> = self.custom.chars().collect();
+        let mut row = 0u16;
+        let mut col = 0u16;
+        for (idx, &c) in chars.iter().enumerate() {
+            if idx >= self.custom_cursor {
+                break;
+            }
+            if c == '\n' {
+                row = row.saturating_add(1);
+                col = 0;
+            } else {
+                col = col.saturating_add(1);
+                if col as usize >= w {
+                    row = row.saturating_add(1);
+                    col = 0;
+                }
+            }
+        }
+        (row, col)
+    }
+
+    fn custom_line_count(&self, wrap_width: u16) -> u16 {
+        let w = wrap_width.max(1) as usize;
+        if self.custom.is_empty() {
+            return 1;
+        }
+        let mut lines = 1u16;
+        let mut col = 0usize;
+        for c in self.custom.chars() {
+            if c == '\n' {
+                lines = lines.saturating_add(1);
+                col = 0;
+            } else {
+                col += 1;
+                if col >= w {
+                    lines = lines.saturating_add(1);
+                    col = 0;
+                }
+            }
+        }
+        // Trailing cursor on a fresh wrap row after a full line.
+        if col == 0 && self.custom_cursor == self.custom.chars().count() && !self.custom.is_empty()
+        {
+            // already counted by wrap; keep
+        }
+        lines.max(1)
     }
 }
 
@@ -1704,14 +1801,22 @@ impl TuiApp {
 
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
-        // Top: shortcuts · Middle: transcript · Input · Bottom: live status
-        // (swapped from the old top-status / bottom-shortcuts layout).
+        let options_open = self.pending_options.is_some();
+        // Grow the input band while choosing so a custom answer can wrap fully.
+        let input_h = if let Some(o) = &self.pending_options {
+            let approx_w = area.width.saturating_sub(4).max(10);
+            let lines = o.custom_line_count(approx_w).saturating_add(2); // borders
+            lines.clamp(4, 10)
+        } else {
+            3
+        };
+        // Top: shortcuts · Middle: transcript (+ inline options) · Input · status
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // shortcuts
-                Constraint::Min(5),    // output
-                Constraint::Length(3), // input
+                Constraint::Min(5),    // output (+ options)
+                Constraint::Length(input_h),
                 Constraint::Length(1), // status
             ])
             .split(area);
@@ -1722,7 +1827,7 @@ impl TuiApp {
 
         // Middle row: output transcript | todo side panel.
         let side_w = ((middle.width * self.todo_panel_pct) / 100).clamp(18, 44);
-        let (output_area, side_area) = if self.show_todo_panel && middle.width > side_w + 24 {
+        let (content_area, side_area) = if self.show_todo_panel && middle.width > side_w + 24 {
             let split = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Min(20), Constraint::Length(side_w)])
@@ -1731,117 +1836,174 @@ impl TuiApp {
         } else {
             (middle, Rect::default())
         };
+
+        // When options are pending, keep transcript above and dock the picker
+        // at the bottom of the same panel (no centered overlay).
+        let (output_area, options_area) = if options_open {
+            let row_count = self
+                .pending_options
+                .as_ref()
+                .map(|o| o.options.len() + 1)
+                .unwrap_or(1);
+            let opt_h = options_inline_height(content_area.height, row_count);
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(opt_h)])
+                .split(content_area);
+            (split[0], split[1])
+        } else {
+            (content_area, Rect::default())
+        };
         self.side_area.set(side_area);
         self.last_output_area.set(output_area);
 
         let shortcuts = Paragraph::new(self.status_bar(shortcuts_area.width));
         frame.render_widget(shortcuts, shortcuts_area);
 
-        let options_open = self.pending_options.is_some();
-        let (input_row, input_col) = self.get_input_cursor_row_col();
+        let (input_row, input_col) = if let Some(o) = &self.pending_options {
+            let wrap_w = input_area.width.saturating_sub(2).max(1);
+            o.custom_cursor_row_col(wrap_w)
+        } else {
+            self.get_input_cursor_row_col()
+        };
         let input_inner_h = input_area.height.saturating_sub(2);
         let input_scroll_y = input_row.saturating_sub(input_inner_h.saturating_sub(1));
         let input_inner_w = input_area.width.saturating_sub(2);
         let input_scroll_x = input_col.saturating_sub(input_inner_w.saturating_sub(1));
 
-        if options_open {
-            // Modal owns the middle + input bands: clear them so transcript
-            // glyphs cannot bleed through the picker.
-            frame.render_widget(Clear, middle);
-            frame.render_widget(
-                Block::default().style(Style::default().bg(THEME.overlay).fg(THEME.text_muted)),
-                middle,
-            );
-            frame.render_widget(Clear, input_area);
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![Span::styled(
-                    "Choose an option — ↑/↓ move · 1–9 select · Enter confirm · Esc dismiss",
-                    Style::default().fg(THEME.warning).add_modifier(Modifier::BOLD),
-                )]))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Waiting for choice ")
-                        .border_style(Style::default().fg(THEME.text_accent))
-                        .style(Style::default().bg(THEME.modal_bg)),
+        // Always keep the transcript visible (including while choosing).
+        let scroll_y = self.output_scroll_y(output_area.width, output_area.height);
+        let output = Paragraph::new(self.get_styled_output_lines())
+            .block(Block::default().borders(Borders::ALL).title(" Output "))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_y, 0));
+        frame.render_widget(output, output_area);
+
+        let inner_width = output_area.width.saturating_sub(2);
+        let inner_height = output_area.height.saturating_sub(2);
+        let total_lines = self
+            .wrapped_line_count(inner_width as usize)
+            .min(u16::MAX as usize) as u16;
+        let max_scroll = total_lines.saturating_sub(inner_height);
+        if max_scroll > 0 {
+            let mut scrollbar_state = ScrollbarState::new(max_scroll as usize)
+                .position(scroll_y.min(max_scroll) as usize);
+            let scrollbar = Scrollbar::default()
+                .orientation(ScrollbarOrientation::VerticalRight)
+                .thumb_style(Style::default().fg(THEME.text_accent))
+                .track_style(Style::default().fg(THEME.surface_alt));
+            frame.render_stateful_widget(scrollbar, output_area, &mut scrollbar_state);
+        }
+
+        if side_area.width > 0 {
+            self.render_todo_panel(frame, side_area);
+        }
+
+        if options_open && options_area.height > 0 {
+            self.render_options_picker(frame, options_area);
+        }
+
+        let input_block =
+            |title: &'static str| Block::default().borders(Borders::ALL).title(title);
+        let input = if let Some(pa) = &self.pending_approval {
+            let is_plan = self.permission_mode == "plan";
+            let title = if is_plan {
+                " Plan — approve proposal? "
+            } else {
+                " Approval Required "
+            };
+            let verb = if is_plan { "Propose" } else { "Allow" };
+            let hint = if is_plan {
+                "  [y execute · n/Esc skip]"
+            } else {
+                "  [y allow · n/Esc deny]"
+            };
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("⚠ {verb} "),
+                    Style::default()
+                        .fg(THEME.warning)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                input_area,
-            );
-        } else {
-            let scroll_y = self.output_scroll_y(output_area.width, output_area.height);
-            let output = Paragraph::new(self.get_styled_output_lines())
-                .block(Block::default().borders(Borders::ALL).title(" Output "))
-                .wrap(Wrap { trim: false })
-                .scroll((scroll_y, 0));
-            frame.render_widget(output, output_area);
-
-            let inner_width = output_area.width.saturating_sub(2);
-            let inner_height = output_area.height.saturating_sub(2);
-            let total_lines = self
-                .wrapped_line_count(inner_width as usize)
-                .min(u16::MAX as usize) as u16;
-            let max_scroll = total_lines.saturating_sub(inner_height);
-            if max_scroll > 0 {
-                let mut scrollbar_state = ScrollbarState::new(max_scroll as usize)
-                    .position(scroll_y.min(max_scroll) as usize);
-                let scrollbar = Scrollbar::default()
-                    .orientation(ScrollbarOrientation::VerticalRight)
-                    .thumb_style(Style::default().fg(THEME.text_accent))
-                    .track_style(Style::default().fg(THEME.surface_alt));
-                frame.render_stateful_widget(scrollbar, output_area, &mut scrollbar_state);
-            }
-
-            if side_area.width > 0 {
-                self.render_todo_panel(frame, side_area);
-            }
-
-            let input_block =
-                |title: &'static str| Block::default().borders(Borders::ALL).title(title);
-            let input = if let Some(pa) = &self.pending_approval {
-                let is_plan = self.permission_mode == "plan";
-                let title = if is_plan {
-                    " Plan — approve proposal? "
+                Span::styled(
+                    format!("{}({})", pa.tool_name, pa.arguments),
+                    Style::default().fg(THEME.text),
+                ),
+                Span::styled(hint, Style::default().fg(THEME.text_muted)),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title)
+                    .border_style(Style::default().fg(THEME.warning)),
+            )
+        } else if let Some(o) = &self.pending_options {
+            // Full custom-answer editor lives in the input band (wrap + scroll).
+            let custom_selected = o.custom_selected();
+            let title = if custom_selected {
+                " Your answer (type freely · ←/→ move · Enter confirm · Esc dismiss) "
+            } else {
+                " Choice — Enter confirm · or type to write your own "
+            };
+            let body = if custom_selected || !o.custom.is_empty() {
+                if o.custom.is_empty() {
+                    Paragraph::new(Line::from(vec![Span::styled(
+                        "Type your own answer…",
+                        Style::default().fg(THEME.text_muted),
+                    )]))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(title)
+                            .border_style(Style::default().fg(THEME.text_accent)),
+                    )
+                    .wrap(Wrap { trim: false })
                 } else {
-                    " Approval Required "
-                };
-                let verb = if is_plan { "Propose" } else { "Allow" };
-                let hint = if is_plan {
-                    "  [y execute · n/Esc skip]"
-                } else {
-                    "  [y allow · n/Esc deny]"
-                };
+                    Paragraph::new(o.custom.as_str())
+                        .block(
+                            Block::default()
+                                .borders(Borders::ALL)
+                                .title(title)
+                                .border_style(Style::default().fg(THEME.text_accent)),
+                        )
+                        .wrap(Wrap { trim: false })
+                        .scroll((input_scroll_y, 0))
+                }
+            } else {
+                let selected_label = o
+                    .options
+                    .get(o.selected)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
                 Paragraph::new(Line::from(vec![
+                    Span::styled("Selected: ", Style::default().fg(THEME.text_muted)),
                     Span::styled(
-                        format!("⚠ {verb} "),
+                        truncate_str(selected_label, input_area.width.saturating_sub(14) as usize),
                         Style::default()
-                            .fg(THEME.warning)
+                            .fg(THEME.text)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!("{}({})", pa.tool_name, pa.arguments),
-                        Style::default().fg(THEME.text),
-                    ),
-                    Span::styled(hint, Style::default().fg(THEME.text_muted)),
                 ]))
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .title(title)
-                        .border_style(Style::default().fg(THEME.warning)),
+                        .border_style(Style::default().fg(THEME.text_accent)),
                 )
-            } else if self.input.is_empty() {
-                Paragraph::new(Line::from(vec![Span::styled(
-                    "Type a message… (Enter send · Shift+Enter newline · ↑/↓ history)",
-                    Style::default().fg(THEME.text_muted),
-                )]))
-                .block(input_block(" Input "))
-            } else {
-                Paragraph::new(self.get_styled_input_lines())
-                    .block(input_block(" Input "))
-                    .scroll((input_scroll_y, input_scroll_x))
             };
-            frame.render_widget(input, input_area);
-        }
+            body
+        } else if self.input.is_empty() {
+            Paragraph::new(Line::from(vec![Span::styled(
+                "Type a message… (Enter send · Shift+Enter newline · ↑/↓ history)",
+                Style::default().fg(THEME.text_muted),
+            )]))
+            .block(input_block(" Input "))
+        } else {
+            Paragraph::new(self.get_styled_input_lines())
+                .block(input_block(" Input "))
+                .scroll((input_scroll_y, input_scroll_x))
+        };
+        frame.render_widget(input, input_area);
 
         let status_style = if self.status == "idle" {
             Style::default().fg(THEME.success)
@@ -1889,15 +2051,18 @@ impl TuiApp {
             self.render_model_picker(frame, area);
         }
 
-        if self.pending_options.is_some() {
-            self.render_options_picker(frame, area);
-        }
-
-        // Place blinking terminal cursor at the scroll-adjusted cursor coordinate
-        if self.pending_approval.is_none() && self.pending_options.is_none() {
-            let cursor_x = input_area.x + 1 + input_col.saturating_sub(input_scroll_x);
-            let cursor_y = input_area.y + 1 + input_row.saturating_sub(input_scroll_y);
-            frame.set_cursor_position((cursor_x, cursor_y));
+        // Place blinking terminal cursor in the main input, or in the custom-answer band.
+        if self.pending_approval.is_none() {
+            let show_cursor = self.pending_options.is_none()
+                || self
+                    .pending_options
+                    .as_ref()
+                    .is_some_and(|o| o.custom_selected() || !o.custom.is_empty());
+            if show_cursor {
+                let cursor_x = input_area.x + 1 + input_col.saturating_sub(input_scroll_x);
+                let cursor_y = input_area.y + 1 + input_row.saturating_sub(input_scroll_y);
+                frame.set_cursor_position((cursor_x, cursor_y));
+            }
         }
     }
 
@@ -1944,22 +2109,24 @@ impl TuiApp {
         frame.render_widget(List::new(content).block(block), area);
     }
 
+    /// Render the options list docked in `area` (bottom of the output column).
+    /// The full custom answer is edited in the input band, not truncated here.
     fn render_options_picker(&self, frame: &mut Frame, area: Rect) {
         let Some(o) = &self.pending_options else {
             return;
         };
-        // Chrome: title border + footer hint + list rows (options + custom).
-        let row_count = o.options.len() + 1;
-        let (modal, list_area) = options_modal_rects(area, row_count);
-        if modal.width < 20 || modal.height < 5 {
+        if area.width < 10 || area.height < 3 {
             return;
         }
-        frame.render_widget(Clear, modal);
+        let row_count = o.options.len() + 1;
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {} ", truncate_str(&o.prompt, (modal.width as usize).saturating_sub(4).max(8))))
+            .title(format!(
+                " Choose · {} ",
+                truncate_str(&o.prompt, (area.width as usize).saturating_sub(14).max(8))
+            ))
             .title_bottom(Line::from(vec![Span::styled(
-                " ↑/↓ · 1–9 · Enter · Esc · type for custom ",
+                " ↑/↓ · 1–9 · Enter · Esc · type custom below ",
                 Style::default().fg(THEME.text_muted),
             )]))
             .border_style(
@@ -1967,21 +2134,15 @@ impl TuiApp {
                     .fg(THEME.text_accent)
                     .add_modifier(Modifier::BOLD),
             )
-            .style(Style::default().bg(THEME.modal_bg).fg(THEME.text));
-        let inner = block.inner(modal);
-        frame.render_widget(block, modal);
+            .style(Style::default().bg(THEME.surface_alt).fg(THEME.text));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
 
-        // List lives in the inner area minus one footer row already in title_bottom;
-        // use full inner for options; store for mouse hit-testing.
-        let list_rect = if list_area.width > 0 {
-            Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: inner.height.min(list_area.height.max(row_count as u16)),
-            }
-        } else {
-            inner
+        let list_rect = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: inner.height.min(row_count as u16).max(1),
         };
         self.options_area.set(list_rect);
 
@@ -1997,24 +2158,19 @@ impl TuiApp {
                     .bg(THEME.text_accent)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(THEME.text).bg(THEME.modal_bg)
+                Style::default().fg(THEME.text).bg(THEME.surface_alt)
             };
             items.push(ListItem::new(Line::from(vec![
                 Span::styled(format!("{marker}{}. ", i + 1), row_style),
                 Span::styled(label, row_style),
             ])));
         }
-        let custom_selected = o.selected >= o.options.len();
-        let custom_display = if o.custom.is_empty() {
-            if custom_selected {
-                "▌".into()
-            } else {
-                "(type to answer)".into()
-            }
-        } else if custom_selected {
-            format!("{}▌", o.custom)
+        let custom_selected = o.custom_selected();
+        let preview = if o.custom.is_empty() {
+            "(type below)".to_string()
         } else {
-            o.custom.clone()
+            // Short preview only — full text is in the input band.
+            truncate_str(&o.custom, max_label.saturating_sub(28).max(8))
         };
         let custom_style = if custom_selected {
             Style::default()
@@ -2022,7 +2178,7 @@ impl TuiApp {
                 .bg(THEME.text_accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(THEME.text_muted).bg(THEME.modal_bg)
+            Style::default().fg(THEME.text_muted).bg(THEME.surface_alt)
         };
         items.push(ListItem::new(Line::from(vec![
             Span::styled(
@@ -2032,11 +2188,11 @@ impl TuiApp {
                 ),
                 custom_style,
             ),
-            Span::styled(truncate_str(&custom_display, max_label.saturating_sub(22)), custom_style),
+            Span::styled(preview, custom_style),
         ])));
 
         frame.render_widget(
-            List::new(items).style(Style::default().bg(THEME.modal_bg)),
+            List::new(items).style(Style::default().bg(THEME.surface_alt)),
             list_rect,
         );
     }
@@ -2196,43 +2352,13 @@ impl TuiApp {
     }
 }
 
-fn centered_rect_px(width: u16, height: u16, r: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(r.height.saturating_sub(height) / 2),
-            Constraint::Length(height),
-            Constraint::Min(0),
-        ])
-        .split(r);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(r.width.saturating_sub(width) / 2),
-            Constraint::Length(width),
-            Constraint::Min(0),
-        ])
-        .split(vertical[1])[1]
-}
-
-/// Outer modal rect and preferred list height for the options picker.
-/// `row_count` is options + the custom-answer row.
-fn options_modal_rects(area: Rect, row_count: usize) -> (Rect, Rect) {
-    let w = 72u16.min(area.width.saturating_sub(4)).max(24.min(area.width));
-    // borders(2) + title + bottom title + list rows
-    let chrome: u16 = 4;
-    let h = ((row_count as u16).saturating_add(chrome))
-        .min(area.height.saturating_sub(2))
-        .max(chrome.saturating_add(1).min(area.height));
-    let modal = centered_rect_px(w, h, area);
-    let list_h = h.saturating_sub(chrome).max(1);
-    let list = Rect {
-        x: modal.x.saturating_add(1),
-        y: modal.y.saturating_add(1),
-        width: modal.width.saturating_sub(2),
-        height: list_h.min(modal.height.saturating_sub(2)),
-    };
-    (modal, list)
+/// Height of the inline options dock at the bottom of the output column.
+/// `row_count` is options + the custom-answer row. Leaves room for transcript.
+fn options_inline_height(content_height: u16, row_count: usize) -> u16 {
+    let chrome: u16 = 3; // top border/title + bottom border/hint
+    let wanted = (row_count as u16).saturating_add(chrome).max(chrome + 1);
+    let max_for_transcript = content_height.saturating_sub(3); // keep ≥3 rows of output
+    wanted.min(max_for_transcript).min(content_height).max(chrome.min(content_height))
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -2468,6 +2594,7 @@ fn apply_agent_event(app: &mut TuiApp, event: AgentEvent) -> bool {
                 options,
                 selected: 0,
                 custom: String::new(),
+                custom_cursor: 0,
             });
             app.status = "choose an option".into();
         }
@@ -3116,9 +3243,9 @@ pub async fn run_tui(
                             continue;
                         }
 
-                        // While an options prompt is pending, the modal owns the
+                        // While an options prompt is pending, the picker owns the
                         // keyboard: ↑/↓ / 1–9 select, Enter confirms, typing edits
-                        // a custom answer, Esc dismisses.
+                        // a custom answer (full text in the input band), Esc dismisses.
                         if app.pending_options.is_some() {
                             match key.code {
                                 KeyCode::Up => {
@@ -3135,14 +3262,34 @@ pub async fn run_tui(
                                         }
                                     }
                                 }
+                                KeyCode::Left => {
+                                    if let Some(o) = app.pending_options.as_mut() {
+                                        o.move_custom_cursor(-1);
+                                    }
+                                }
+                                KeyCode::Right => {
+                                    if let Some(o) = app.pending_options.as_mut() {
+                                        o.move_custom_cursor(1);
+                                    }
+                                }
                                 KeyCode::Home => {
                                     if let Some(o) = app.pending_options.as_mut() {
-                                        o.selected = 0;
+                                        if o.custom_selected() || !o.custom.is_empty() {
+                                            o.custom_cursor = 0;
+                                            o.selected = o.options.len();
+                                        } else {
+                                            o.selected = 0;
+                                        }
                                     }
                                 }
                                 KeyCode::End => {
                                     if let Some(o) = app.pending_options.as_mut() {
-                                        o.selected = o.options.len();
+                                        if o.custom_selected() || key.modifiers.contains(KeyModifiers::CONTROL) {
+                                            o.custom_cursor = o.custom.chars().count();
+                                            o.selected = o.options.len();
+                                        } else {
+                                            o.selected = o.options.len();
+                                        }
                                     }
                                 }
                                 KeyCode::Enter => {
@@ -3178,26 +3325,33 @@ pub async fn run_tui(
                                 }
                                 KeyCode::Backspace => {
                                     if let Some(o) = app.pending_options.as_mut() {
-                                        o.custom.pop();
-                                        o.selected = o.options.len();
+                                        o.backspace_custom();
+                                    }
+                                }
+                                KeyCode::Delete => {
+                                    if let Some(o) = app.pending_options.as_mut() {
+                                        o.delete_custom();
                                     }
                                 }
                                 KeyCode::Char(c) if c.is_ascii_digit() => {
                                     if let Some(o) = app.pending_options.as_mut() {
                                         let n = c.to_digit(10).unwrap_or(0) as usize;
-                                        if n >= 1 && n <= o.options.len() {
+                                        // Digits select an option only when custom is empty
+                                        // and the custom row is not focused for typing.
+                                        if n >= 1
+                                            && n <= o.options.len()
+                                            && o.custom.is_empty()
+                                            && !o.custom_selected()
+                                        {
                                             o.selected = n - 1;
                                         } else {
-                                            // Digits beyond option count edit custom.
-                                            o.custom.push(c);
-                                            o.selected = o.options.len();
+                                            o.insert_custom_char(c);
                                         }
                                     }
                                 }
                                 KeyCode::Char(c) => {
                                     if let Some(o) = app.pending_options.as_mut() {
-                                        o.custom.push(c);
-                                        o.selected = o.options.len();
+                                        o.insert_custom_char(c);
                                     }
                                 }
                                 _ => {}
@@ -4211,22 +4365,34 @@ mod tests {
     }
 
     #[test]
-    fn options_modal_rect_fits_in_frame() {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 100,
-            height: 40,
+    fn options_inline_height_leaves_transcript_room() {
+        let h = options_inline_height(40, 4);
+        assert!(h >= 4, "height={h}");
+        assert!(h <= 37, "must leave ≥3 rows for transcript, got {h}");
+        // Tiny frame: still returns something usable.
+        let tiny = options_inline_height(5, 8);
+        assert!(tiny >= 1);
+        assert!(tiny <= 5);
+    }
+
+    #[test]
+    fn custom_answer_cursor_edits_in_place() {
+        let mut o = OptionsState {
+            prompt: "pick".into(),
+            options: vec!["A".into(), "B".into()],
+            selected: 2,
+            custom: "hello".into(),
+            custom_cursor: 5,
         };
-        let (modal, list) = options_modal_rects(area, 4);
-        assert!(modal.width >= 24);
-        assert!(modal.height >= 5);
-        assert!(modal.x + modal.width <= area.width);
-        assert!(modal.y + modal.height <= area.height);
-        assert!(list.width > 0);
-        assert!(list.height >= 1);
-        assert!(list.x >= modal.x);
-        assert!(list.y >= modal.y);
+        o.move_custom_cursor(-2);
+        assert_eq!(o.custom_cursor, 3);
+        o.insert_custom_char('X');
+        assert_eq!(o.custom, "helXlo");
+        assert_eq!(o.custom_cursor, 4);
+        o.backspace_custom();
+        assert_eq!(o.custom, "hello");
+        assert!(o.custom_line_count(10) >= 1);
+        assert_eq!(o.text(), "hello");
     }
 
     #[test]
