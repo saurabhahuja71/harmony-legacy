@@ -1911,23 +1911,25 @@ impl TuiApp {
         } else {
             3
         };
-        // Workspace (top) · Output · live status · Input · shortcuts (bottom).
-        // Status sits just above Input so running/idle is visible before typing.
+        // Workspace · Output · activity (executing/thinking) · Harmony · Input · shortcuts.
+        // Activity sits below Output and above the Harmony identity bar.
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1), // workspace path (top)
                 Constraint::Min(5),    // output (+ options)
-                Constraint::Length(1), // live status (thinking / idle / …)
+                Constraint::Length(1), // activity (thinking / executing / idle)
+                Constraint::Length(1), // Harmony identity bar
                 Constraint::Length(input_h),
                 Constraint::Length(1), // shortcuts (bottom)
             ])
             .split(area);
         let workspace_area = chunks[0];
         let middle = chunks[1];
-        let status_area = chunks[2];
-        let input_area = chunks[3];
-        let shortcuts_area = chunks[4];
+        let activity_area = chunks[2];
+        let harmony_area = chunks[3];
+        let input_area = chunks[4];
+        let shortcuts_area = chunks[5];
 
         // Middle row: output transcript | todo side panel.
         let side_w = ((middle.width * self.todo_panel_pct) / 100).clamp(18, 44);
@@ -2112,7 +2114,7 @@ impl TuiApp {
         };
         frame.render_widget(input, input_area);
 
-        let status_style = if self.status == "idle" {
+        let activity_style = if self.status == "idle" {
             Style::default().fg(THEME.success)
         } else {
             Style::default()
@@ -2125,7 +2127,20 @@ impl TuiApp {
         } else {
             String::new()
         };
-        let status = Paragraph::new(Line::from(vec![
+        // Activity row: executing / thinking / idle — below Output, above Harmony.
+        let activity = Paragraph::new(Line::from(vec![
+            Span::styled(
+                " Activity ",
+                Style::default()
+                    .fg(THEME.text_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{spinner}{}", self.status), activity_style),
+        ]));
+        frame.render_widget(activity, activity_area);
+
+        // Harmony identity bar (no activity text — that lives in the row above).
+        let harmony = Paragraph::new(Line::from(vec![
             Span::styled(
                 " Harmony ",
                 Style::default()
@@ -2145,10 +2160,8 @@ impl TuiApp {
                 ),
                 Style::default().fg(THEME.text_muted),
             ),
-            Span::raw(" | "),
-            Span::styled(format!("{spinner}{}", self.status), status_style),
         ]));
-        frame.render_widget(status, status_area);
+        frame.render_widget(harmony, harmony_area);
 
         if self.show_help {
             self.render_help(frame, area);
