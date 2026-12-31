@@ -936,6 +936,8 @@ pub struct TuiApp {
     pub model: String,
     pub provider: String,
     pub session_id: String,
+    /// Absolute workspace / folder path shown on the top bar.
+    pub workspace_path: String,
     pub show_help: bool,
     available_models: Vec<String>,
     show_model_picker: bool,
@@ -1012,6 +1014,7 @@ impl TuiApp {
             model: session.model.clone(),
             provider: "unknown".into(),
             session_id: session.id.clone(),
+            workspace_path: session.workspace.display().to_string(),
             show_help: false,
             available_models,
             show_model_picker: false,
@@ -1810,21 +1813,23 @@ impl TuiApp {
         } else {
             3
         };
-        // Output · live status · Input · shortcuts (bottom).
+        // Workspace (top) · Output · live status · Input · shortcuts (bottom).
         // Status sits just above Input so running/idle is visible before typing.
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(1), // workspace path (top)
                 Constraint::Min(5),    // output (+ options)
                 Constraint::Length(1), // live status (thinking / idle / …)
                 Constraint::Length(input_h),
                 Constraint::Length(1), // shortcuts (bottom)
             ])
             .split(area);
-        let middle = chunks[0];
-        let status_area = chunks[1];
-        let input_area = chunks[2];
-        let shortcuts_area = chunks[3];
+        let workspace_area = chunks[0];
+        let middle = chunks[1];
+        let status_area = chunks[2];
+        let input_area = chunks[3];
+        let shortcuts_area = chunks[4];
 
         // Middle row: output transcript | todo side panel.
         let side_w = ((middle.width * self.todo_panel_pct) / 100).clamp(18, 44);
@@ -1857,6 +1862,8 @@ impl TuiApp {
         };
         self.side_area.set(side_area);
         self.last_output_area.set(output_area);
+
+        frame.render_widget(self.workspace_bar(workspace_area.width), workspace_area);
 
         let shortcuts = Paragraph::new(self.status_bar(shortcuts_area.width));
         frame.render_widget(shortcuts, shortcuts_area);
@@ -2196,6 +2203,46 @@ impl TuiApp {
             List::new(items).style(Style::default().bg(THEME.surface_alt)),
             list_rect,
         );
+    }
+
+    /// Top bar: full workspace / folder path (left-elide only if wider than the terminal).
+    fn workspace_bar(&self, width: u16) -> Paragraph<'static> {
+        let prefix = " Workspace ";
+        let path = self.workspace_path.clone();
+        let available = width.saturating_sub(prefix.len() as u16).saturating_sub(1) as usize;
+        let shown = if available == 0 {
+            String::new()
+        } else if path.chars().count() <= available {
+            path
+        } else if available <= 1 {
+            "…".into()
+        } else {
+            // Keep the end of the path (most specific folders).
+            let keep = available.saturating_sub(1);
+            let suffix: String = path
+                .chars()
+                .rev()
+                .take(keep)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("…{suffix}")
+        };
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(THEME.text_accent)
+                    .add_modifier(Modifier::BOLD)
+                    .bg(THEME.surface_alt),
+            ),
+            Span::styled(
+                shown,
+                Style::default().fg(THEME.text).bg(THEME.surface_alt),
+            ),
+        ]))
+        .style(Style::default().bg(THEME.surface_alt))
     }
 
     fn status_bar(&self, width: u16) -> Line<'static> {
@@ -4059,6 +4106,7 @@ async fn handle_slash_command(
             };
             *session = new_session;
             app.session_id = new_id;
+            app.workspace_path = session.workspace.display().to_string();
             app.output_text.clear();
             app.tool_cards.clear();
             app.selection = None;
